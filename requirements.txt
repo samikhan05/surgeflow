@@ -1,0 +1,7 @@
+pyspark==3.5.9
+kafka-python
+pandas
+numpy
+streamlit
+plotly
+scikit-learn
