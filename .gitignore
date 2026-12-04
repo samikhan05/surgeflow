@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Spark / Kafka runtime files (never push these)
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+kafka-logs/
+output/
+data/
+*.log
+
+# Editors
+.vscode/
+.idea/
