@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+import warnings
 from collections import deque
 
 import pandas as pd
@@ -24,12 +25,17 @@ import streamlit as st
 PROJECT_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROJECT_HOME, "simulator"))
 from config import (CONTROL_FILE, DEFAULT_CONTROL, KAFKA_BOOTSTRAP, STATUS_FILE,  # noqa: E402
-                    TOPIC_PRICES, ZONE_NAMES, ZONES)
+                    TOPIC_FORECAST, TOPIC_PRICES, ZONE_NAMES, ZONES)
+
+warnings.filterwarnings("ignore", message=".*does not implement kafka.serializer.*")   # kafka-python 3 notice
 
 CONTROL_PATH = os.path.join(PROJECT_HOME, CONTROL_FILE)
 STATUS_PATH = os.path.join(PROJECT_HOME, STATUS_FILE)
-PRICES_CSV = os.path.join(PROJECT_HOME, "output", "prices.csv")
-METRICS_CSV = os.path.join(PROJECT_HOME, "output", "engine_metrics.csv")
+OUTPUT_DIR = os.environ.get("SURGEFLOW_OUTPUT_DIR", os.path.join(PROJECT_HOME, "output"))
+PRICES_CSV = os.path.join(OUTPUT_DIR, "prices.csv")
+METRICS_CSV = os.path.join(OUTPUT_DIR, "engine_metrics.csv")
+FORECASTS_CSV = os.path.join(OUTPUT_DIR, "forecasts.csv")
+FORECAST_EVAL_CSV = os.path.join(OUTPUT_DIR, "forecast_eval.csv")
 PRICE_CAP = 2.5
 TZ = "Asia/Karachi"
 
@@ -43,13 +49,14 @@ st.set_page_config(page_title="SurgeFlow | Live Surge Pricing", page_icon="⚡",
 
 
 # ----------------------------------------------------------------------------------
-# Live price feed: background thread that consumes the Kafka topic 'surge-prices'
-# (falls back to output/prices.csv if Kafka is not reachable)
+# Live feed: background thread that consumes the Kafka topics 'surge-prices' and 'surge-forecast'
+# (falls back to output/prices.csv and output/forecasts.csv if Kafka is not reachable)
 # ----------------------------------------------------------------------------------
 class PriceFeed:
     def __init__(self, bootstrap):
         self.bootstrap = bootstrap
         self.records = deque(maxlen=30000)
+        self.forecasts = {}               # zone -> latest forecast record
         self.lock = threading.Lock()
         self.connected = False
         self.last_message_at = None
@@ -66,13 +73,24 @@ class PriceFeed:
                     self.records.extend(df.to_dict("records"))
             except Exception:
                 pass
+        if os.path.exists(FORECASTS_CSV):
+            try:
+                for rec in pd.read_csv(FORECASTS_CSV).tail(50).to_dict("records"):
+                    self._add_forecast(rec)
+            except Exception:
+                pass
+
+    def _add_forecast(self, rec):
+        old = self.forecasts.get(rec["zone"])
+        if old is None or rec["made_at_window_ms"] >= old["made_at_window_ms"]:
+            self.forecasts[rec["zone"]] = rec
 
     def _run(self):
         while True:
             try:
                 from kafka import KafkaConsumer
                 consumer = KafkaConsumer(
-                    TOPIC_PRICES,
+                    TOPIC_PRICES, TOPIC_FORECAST,
                     bootstrap_servers=self.bootstrap,
                     auto_offset_reset="latest",
                     enable_auto_commit=False,
@@ -80,9 +98,12 @@ class PriceFeed:
                 )
                 self.connected = True
                 while True:
-                    for _tp, msgs in consumer.poll(timeout_ms=1000).items():
+                    for tp, msgs in consumer.poll(timeout_ms=1000).items():
                         with self.lock:
                             for m in msgs:
+                                if tp.topic == TOPIC_FORECAST:
+                                    self._add_forecast(m.value)
+                                    continue
                                 self.records.append(m.value)
                                 self.messages += 1
                         self.last_message_at = time.time()
@@ -99,8 +120,19 @@ class PriceFeed:
         if df.empty:
             return df
         df = df.drop_duplicates(subset=["zone", "window_end_ms"], keep="last")
+        if "smoothed_multiplier" not in df:                  # CSV from an older engine version
+            df["smoothed_multiplier"] = df["multiplier"]
         df["time"] = pd.to_datetime(df["window_end_ms"], unit="ms", utc=True).dt.tz_convert(TZ)
         return df.sort_values("window_end_ms")
+
+    def forecast_for(self, latest):
+        """Forecast per zone, only if it was made for (about) the window that is shown now."""
+        newest = latest["window_end_ms"].max()
+        out = {}
+        for zone, f in list(self.forecasts.items()):
+            if newest - f["made_at_window_ms"] <= 30_000:
+                out[zone] = f
+        return out
 
 
 @st.cache_resource
@@ -189,11 +221,11 @@ def sidebar():
     sb.caption("Changes reach the simulator within a second.")
 
     sb.subheader("Quick scenarios")
-    sb.button("🌧️ Rainy evening rush", use_container_width=True,
+    sb.button("🌧️ Rainy evening rush", width="stretch",
               on_click=scenario, args=("🌧️ Rain", EVENT_NONE, "🌆 Evening rush (17:30)"))
-    sb.button("🏏 Cricket match at Saddar", use_container_width=True,
+    sb.button("🏏 Cricket match at Saddar", width="stretch",
               on_click=scenario, args=("☀️ Clear", "Saddar", "🌆 Evening rush (17:30)"))
-    sb.button("↩️ Back to normal", use_container_width=True,
+    sb.button("↩️ Back to normal", width="stretch",
               on_click=scenario, args=("☀️ Clear", EVENT_NONE, "⏱️ Live city clock"))
 
     sb.subheader("Manual control")
@@ -207,7 +239,8 @@ def sidebar():
         st.slider("Duplicate events %", 0.0, 30.0, step=1.0, key="dup_pct", on_change=save_widgets)
 
     sb.divider()
-    sb.caption(f"Fair price cap: **{PRICE_CAP}x** · Window 60 s, slide 10 s · Watermark 60 s")
+    sb.caption(f"Fair price cap: **{PRICE_CAP}x** · Window 60 s, slide 10 s · Watermark 60 s · "
+               "1 real minute = 1 city hour")
 
 
 # ----------------------------------------------------------------------------------
@@ -226,14 +259,21 @@ def header(status):
 
 def kpis(latest, prev, status):
     c = st.columns(6)
+    live_status = status if status and time.time() - status.get("updated_at", 0) < 5 else None
     avg_now = latest["multiplier"].mean()
     avg_prev = prev["multiplier"].mean() if not prev.empty else avg_now
     c[0].metric("Average price", f"{avg_now:.2f}x", f"{avg_now - avg_prev:+.2f}", delta_color="inverse")
     c[1].metric("Zones in surge", f"{(latest['status'] == 'surge').sum()} / {len(latest)}")
-    c[2].metric("Ride requests (last 60 s)", int(latest["requests"].sum()))
-    c[3].metric("Free drivers", int(latest["available_drivers"].sum()))
-    unmet = latest.apply(lambda r: max(0, r["requests"] - r["available_drivers"]), axis=1).sum()
-    c[4].metric("Riders without driver", int(unmet))
+    c[2].metric("Ride requests (last 60 s)", int(latest["requests"].sum()),
+                help="60 real seconds = 1 city hour")
+    c[3].metric("Free drivers (avg)", int(round(latest["available_drivers"].sum())),
+                help="Average number of free drivers during the window, from driver heartbeats")
+    if live_status and live_status.get("accepted"):
+        rate = live_status["cancelled"] / max(live_status["accepted"], 1) * 100
+        c[4].metric("Riders cancelled", f"{rate:.1f}%", f"{live_status.get('riders_waiting', 0)} waiting now",
+                    delta_color="off", help="Riders who accepted the price but no driver came in time")
+    else:
+        c[4].metric("Riders cancelled", "–")
     c[5].metric("Price latency", f"{latest['latency_ms'].max() / 1000:.1f} s",
                 help="Time from a window closing to its price being published")
 
@@ -256,7 +296,7 @@ def city_map(latest):
                              map_provider="carto", map_style="light"), height=430)
 
 
-def zone_table(latest, prev):
+def zone_table(latest, prev, forecast):
     prev_price = dict(zip(prev["zone"], prev["multiplier"])) if not prev.empty else {}
     rows = []
     for _, r in latest.sort_values("multiplier", ascending=False).iterrows():
@@ -267,33 +307,45 @@ def zone_table(latest, prev):
             "Zone": r["zone"],
             "Price": r["multiplier"],
             "Trend": trend,
+            "In 1 h": forecast[r["zone"]]["predicted_multiplier"] if r["zone"] in forecast else None,
             "Riders": int(r["requests"]),
-            "Drivers": int(r["available_drivers"]),
+            "Drivers": round(float(r["available_drivers"]), 1),
             "Ratio": r["ratio"],
         })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, height=400,
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=400,
                  column_config={
                      "Price": st.column_config.ProgressColumn("Price", format="%.1fx", min_value=1.0,
                                                               max_value=PRICE_CAP),
+                     "In 1 h": st.column_config.NumberColumn(format="%.1fx",
+                                                             help="ML forecast: price 1 city hour (60 s) from now"),
+                     "Drivers": st.column_config.NumberColumn(format="%.1f", help="average free drivers"),
                      "Ratio": st.column_config.NumberColumn(format="%.2f", help="ride requests / free drivers"),
                  })
 
 
-def driver_suggestions(latest):
+def driver_suggestions(latest, forecast):
     st.markdown("#### 🚗 Driver suggestions")
-    hot = latest[latest["multiplier"] >= 1.3].sort_values("multiplier", ascending=False)
-    calm = latest[(latest["ratio"] < 0.7) & (latest["available_drivers"] >= 5)] \
+    data = latest.copy()
+    expected = pd.to_numeric(data["zone"].map(lambda z: forecast[z]["predicted_multiplier"] if z in forecast else None))
+    data["expected"] = expected.fillna(data["multiplier"])
+    # a zone is worth driving to if it is expensive now AND still expected to be expensive when you arrive
+    data["score"] = data[["multiplier", "expected"]].min(axis=1)
+    hot = data[data["score"] >= 1.3].sort_values("score", ascending=False)
+    calm = data[(data["ratio"] < 2.0) & (data["available_drivers"] >= 3)] \
         .sort_values("available_drivers", ascending=False)
-    if hot.empty:
+    rising = data[(data["expected"] - data["multiplier"] >= 0.3)].sort_values("expected", ascending=False)
+    if hot.empty and rising.empty:
         st.success("City is balanced. No repositioning needed right now.")
         return
     calm_list = list(calm.itertuples())
     for i, h in enumerate(hot.head(4).itertuples()):
-        waiting = max(0, int(h.requests) - int(h.available_drivers))
-        src = f"Drivers in **{calm_list[i].zone}** ({int(calm_list[i].available_drivers)} free) → " \
+        src = f"Drivers in **{calm_list[i].zone}** ({calm_list[i].available_drivers:.0f} free) → " \
             if i < len(calm_list) else ""
-        st.markdown(f"{STATUS_STYLE[h.status]['emoji']} {src}go to **{h.zone}**: "
-                    f"**{h.multiplier:.1f}x**, about {waiting} riders waiting")
+        st.markdown(f"{STATUS_STYLE[h.status]['emoji']} {src}go to **{h.zone}**: **{h.multiplier:.1f}x** now, "
+                    f"expected **{h.expected:.1f}x** in 1 city hour")
+    for r in rising.head(2).itertuples():
+        if r.zone not in set(hot.head(4)["zone"]):
+            st.markdown(f"🔮 **{r.zone}** is expected to rise from {r.multiplier:.1f}x to **{r.expected:.1f}x**")
 
 
 def charts(df):
@@ -309,7 +361,7 @@ def charts(df):
         fig.add_hline(y=PRICE_CAP, line_dash="dash", line_color="gray", annotation_text="fair price cap")
         fig.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="price multiplier",
                           yaxis_range=[0.9, PRICE_CAP + 0.2], legend=dict(orientation="h", y=-0.2))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     zone = st.session_state.get("chart_zone", ZONE_NAMES[0])
     z = recent[recent["zone"] == zone]
@@ -319,7 +371,7 @@ def charts(df):
         fig.add_trace(go.Scatter(x=z["time"], y=z["available_drivers"], name="free drivers"))
         fig.update_layout(height=300, margin=dict(l=10, r=10, t=30, b=10), title=f"{zone}: last 15 minutes",
                           legend=dict(orientation="h", y=-0.2))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     with tab3:
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=z["time"], y=z["target_multiplier"], name="raw price (no smoothing)",
@@ -331,12 +383,12 @@ def charts(df):
         fig.update_layout(height=300, margin=dict(l=10, r=10, t=30, b=10),
                           title=f"{zone}: price changes, raw {changes_raw} vs smoothed {changes_pub}",
                           legend=dict(orientation="h", y=-0.2))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
 
 def system_health(feed, df, status):
     st.markdown("#### 🩺 System health")
-    c = st.columns(5)
+    c = st.columns(6)
     if feed.connected:
         age = f"{time.time() - feed.last_message_at:.0f}s ago" if feed.last_message_at else "waiting..."
         c[0].metric("Kafka feed", "🟢 connected", age, delta_color="off")
@@ -363,6 +415,17 @@ def system_health(feed, df, status):
         except Exception:
             pass
 
+    if os.path.exists(FORECAST_EVAL_CSV):
+        try:
+            ev = pd.read_csv(FORECAST_EVAL_CSV).tail(600)
+            c[5].metric("Forecast error (MAE)", f"{ev['abs_error'].mean():.2f}x",
+                        f"{ev['persistence_abs_error'].mean():.2f}x if we assume no change", delta_color="off",
+                        help="Live check: forecast made 60 s ago vs the real price now")
+        except Exception:
+            pass
+    else:
+        c[5].metric("Forecast", "⚪ not running", help="Start it with: python ml/forecast_service.py")
+
 
 # ----------------------------------------------------------------------------------
 # Page
@@ -383,18 +446,19 @@ def live():
     latest = df[df["window_end_ms"] == ends[-1]]
     prev = df[df["window_end_ms"] == ends[-2]] if len(ends) > 1 else latest.iloc[0:0]
 
+    forecast = feed.forecast_for(latest)
     kpis(latest, prev, status)
     left, right = st.columns([1.25, 1])
     with left:
         city_map(latest)
     with right:
-        zone_table(latest, prev)
+        zone_table(latest, prev, forecast)
     a, b = st.columns([3, 2])
     with a:
         charts(df)
     with b:
         st.selectbox("Zone for detail charts", ZONE_NAMES, key="chart_zone")
-        driver_suggestions(latest)
+        driver_suggestions(latest, forecast)
     system_health(feed, df, status)
 
 

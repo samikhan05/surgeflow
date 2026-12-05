@@ -1,0 +1,60 @@
+{
+  "train_rows": 43020,
+  "test_rows": 4140,
+  "horizon_sec": 60,
+  "improvement_vs_persistence": 0.3459,
+  "model": {
+    "mae": 0.2855,
+    "rmse": 0.3872,
+    "mae_when_price_changes": 0.3305,
+    "status_accuracy": 0.586,
+    "within_0_2": 0.4891
+  },
+  "baseline_persistence": {
+    "mae": 0.4365,
+    "rmse": 0.6453,
+    "mae_when_price_changes": 0.6919,
+    "status_accuracy": 0.4998,
+    "within_0_2": 0.499
+  },
+  "baseline_trend": {
+    "mae": 0.4636,
+    "rmse": 0.7064,
+    "mae_when_price_changes": 0.7235,
+    "status_accuracy": 0.5355,
+    "within_0_2": 0.5222
+  },
+  "feature_importance": {
+    "requests": 0.12642,
+    "ratio": 0.1075,
+    "zone_id": 0.05306,
+    "available_drivers": 0.04229,
+    "hour_sin": 0.04137,
+    "available_drivers_lag1": 0.02572,
+    "city_requests_trend": 0.02271,
+    "city_drivers": 0.01973,
+    "hour_cos": 0.01963,
+    "city_requests": 0.01657,
+    "requests_lag6": 0.01297,
+    "requests_lag1": 0.0113,
+    "city_mean_price": 0.00786,
+    "available_drivers_lag3": 0.00754,
+    "target_multiplier_lag3": 0.00567,
+    "city_surge_share": 0.00537,
+    "city_hour": 0.0048,
+    "target_multiplier_lag1": 0.00368,
+    "target_mean6": 0.00355,
+    "requests_trend": 0.00354,
+    "multiplier_lag1": 0.00322,
+    "drivers_trend": 0.00287,
+    "available_drivers_lag6": 0.00272,
+    "target_multiplier": 0.00264,
+    "requests_lag3": 0.0025,
+    "target_multiplier_lag6": 0.00222,
+    "zone_type": 0.00209,
+    "multiplier": 0.00132,
+    "smoothed_multiplier": 0.00113,
+    "multiplier_lag3": 0.00062,
+    "multiplier_lag6": -0.00017
+  }
+}
