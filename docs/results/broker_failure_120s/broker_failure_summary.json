@@ -1,0 +1,17 @@
+{
+  "outage_seconds": 124.4,
+  "longest_gap_between_prices_s": 144.9,
+  "first_price_after_kafka_up_s": 17.5,
+  "windows_missing": 0,
+  "windows_during_outage_priced_later": 13,
+  "requests_counted_pct_outage_windows": 79.2,
+  "requests_counted_pct_all": 91.6,
+  "engine_query_restarts": 1,
+  "engine_publish_failures": 0,
+  "simulator_events_buffered_during_outage": 756,
+  "simulator_events_lost": 0,
+  "events_recorded": 12306,
+  "kafka_stop_ms": 1796506489247,
+  "kafka_down_ms": 1796506490281,
+  "kafka_up_ms": 1796506613693
+}

@@ -1,0 +1,5 @@
+config,alpha,deadband,changes_per_zone_per_city_hour,avg_change_size,up_down_flips_per_zone_per_city_hour,price_std,tracking_error_vs_target
+raw (no smoothing),1.0,0.0,1.78,0.378,0.28,0.658,0.007
+smoothing a=0.5,0.5,0.0,2.62,0.22,0.19,0.614,0.095
+smoothing a=0.5 + dead-band (used),0.5,0.15,1.83,0.295,0.05,0.599,0.116
+smoothing a=0.3 + dead-band,0.3,0.15,1.84,0.241,0.02,0.544,0.214
