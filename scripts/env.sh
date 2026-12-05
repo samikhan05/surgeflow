@@ -7,5 +7,6 @@ export PATH=$JAVA_HOME/bin:$PATH
 export KAFKA_HOME=$HOME/kafka
 export PROJECT_HOME=$HOME/surgeflow
 source $HOME/pyspark-env/bin/activate
+export PYTHONUNBUFFERED=1                              # print logs immediately (also when saved to a file)
 
 echo "SurgeFlow env loaded (Java 11, pyspark-env active)"

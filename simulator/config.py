@@ -4,11 +4,16 @@ Zones of Islamabad / Rawalpindi used by the simulator, the Spark job and the das
 Coordinates are approximate zone centres (good enough for a city simulation).
 """
 
+import os
+
 # ---------------- Kafka ----------------
-KAFKA_BOOTSTRAP = "localhost:9092"
-TOPIC_REQUESTS = "ride-requests"
-TOPIC_DRIVERS = "driver-locations"
-TOPIC_PRICES = "surge-prices"
+KAFKA_BOOTSTRAP = os.environ.get("SURGEFLOW_KAFKA", "localhost:9092")
+# Tests set SURGEFLOW_TOPIC_PREFIX=test- so they use their own topics and never disturb the live demo
+TOPIC_PREFIX = os.environ.get("SURGEFLOW_TOPIC_PREFIX", "")
+TOPIC_REQUESTS = TOPIC_PREFIX + "ride-requests"
+TOPIC_DRIVERS = TOPIC_PREFIX + "driver-locations"
+TOPIC_PRICES = TOPIC_PREFIX + "surge-prices"
+TOPIC_FORECAST = TOPIC_PREFIX + "surge-forecast"     # ML price forecast per zone (ml/forecast_service.py)
 
 # File the dashboard writes to control the simulator (weather, events, rush hour...)
 CONTROL_FILE = "runtime/control.json"
@@ -41,10 +46,30 @@ DEMAND_PROFILES = {
     "commercial":  {"night": 0.20, "bumps": [(13.0, 0.6, 2.0), (19.5, 1.4, 2.0)]},
 }
 
+# ---------------- Driver supply ----------------
+# Share of all drivers that are online (working) at a given hour. Same "night + bumps" idea as demand:
+# few drivers at night, most of them during the morning and evening rush.
+DRIVER_SUPPLY = {"night": 0.30, "bumps": [(8.5, 0.55, 2.0), (13.0, 0.35, 2.5), (19.0, 0.60, 3.0)]}
+
+# Driver app sends location + status every HEARTBEAT_SEC real seconds.
+# The engine uses this to turn "number of 'available' heartbeats" into "average free drivers".
+HEARTBEAT_SEC = 5.0
+
+# ---------------- Travel ----------------
+CITY_SPEED_KMH = 30        # average speed in city traffic (clear weather)
+ROAD_FACTOR = 1.35         # roads are longer than the straight line between two points
+PICKUP_MIN = (3, 8)        # minutes for a driver to reach the rider inside the zone
+SAME_ZONE_TRIP_KM = (2, 5) # trip length when pickup and drop-off are in the same zone
+
+# ---------------- Rider behaviour ----------------
+PRICE_ELASTICITY = 0.6     # chance a rider accepts the price = exp(-0.6 * (multiplier - 1))
+RIDER_PATIENCE_MIN = (2, 8)  # minutes a rider waits for a driver before cancelling
+
 # ---------------- Scenario effects ----------------
 WEATHER = {
-    "clear": {"demand": 1.0, "trip_time": 1.0},
-    "rain":  {"demand": 1.8, "trip_time": 1.3},   # more people want rides, traffic is slower
+    # demand: more people want rides | trip_time: traffic is slower | supply: some drivers stay home
+    "clear": {"demand": 1.0, "trip_time": 1.0, "supply": 1.0},
+    "rain":  {"demand": 1.8, "trip_time": 1.3, "supply": 0.85},
 }
 EVENT_DEMAND_BOOST = 4.0   # e.g. cricket match / concert in one zone
 

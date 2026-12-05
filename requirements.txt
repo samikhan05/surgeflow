@@ -4,4 +4,7 @@ pandas
 numpy
 streamlit
 plotly
+pydeck
 scikit-learn
+joblib
+matplotlib
