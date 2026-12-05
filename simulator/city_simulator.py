@@ -31,7 +31,7 @@ import uuid
 
 import numpy as np
 
-from config import (CONTROL_FILE, DEFAULT_CONTROL, DEMAND_PROFILES, EVENT_DEMAND_BOOST,
+from config import (CONTROL_FILE, STATUS_FILE, DEFAULT_CONTROL, DEMAND_PROFILES, EVENT_DEMAND_BOOST,
                     KAFKA_BOOTSTRAP, TOPIC_DRIVERS, TOPIC_REQUESTS, WEATHER, ZONE_NAMES, ZONES)
 
 
@@ -70,6 +70,32 @@ def load_control(path, base, cached, cached_mtime):
         return dict(base), None          # no control file -> command-line settings
     except json.JSONDecodeError:
         return cached, cached_mtime      # file half-written -> keep last good settings
+
+
+def write_status(city, hour, events_per_sec, failures):
+    """Small JSON file the dashboard reads to show the city clock and simulator health."""
+    try:
+        os.makedirs(os.path.dirname(STATUS_FILE), exist_ok=True)
+        status = {
+            "updated_at": time.time(),
+            "sim_hour": round(hour, 3),
+            "weather": city.control["weather"],
+            "event_zone": city.control.get("event_zone"),
+            "fixed_hour": city.control.get("fixed_hour"),
+            "rate_scale": city.control["rate_scale"],
+            "events_per_sec": round(events_per_sec, 1),
+            "drivers_total": len(city.drivers),
+            "drivers_free": sum(1 for d in city.drivers if d["status"] == "available"),
+            "requests": city.stats["requests"],
+            "matched": city.stats["matched"],
+            "send_failures": failures,
+        }
+        tmp = STATUS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(status, f)
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
 
 
 # ----------------------------------------------------------------------------------
@@ -329,9 +355,17 @@ def main():
     now = time.time()
     start = now
     last_stats, last_sent = now, 0
+    last_status, last_rate, last_rate_sent, status_rate = 0.0, now, 0, 0.0
     try:
         while True:
             hour = city.step(now, args.tick, sink, recorder)
+
+            if now - last_status >= 1.0:
+                write_status(city, hour, status_rate, sink.failed)
+                last_status = now
+            if now - last_rate >= 2.0:
+                status_rate = (city.stats["sent"] - last_rate_sent) / (now - last_rate)
+                last_rate, last_rate_sent = now, city.stats["sent"]
 
             if now - last_stats >= args.stats_every:
                 rate = (city.stats["sent"] - last_sent) / (now - last_stats)
