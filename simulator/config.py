@@ -12,6 +12,8 @@ TOPIC_PRICES = "surge-prices"
 
 # File the dashboard writes to control the simulator (weather, events, rush hour...)
 CONTROL_FILE = "runtime/control.json"
+# File the simulator writes so the dashboard can show the city clock and status
+STATUS_FILE = "runtime/sim_status.json"
 
 # ---------------- Zones ----------------
 # type        -> decides the daily demand pattern (see DEMAND_PROFILES)
