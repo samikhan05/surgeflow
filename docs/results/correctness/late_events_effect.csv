@@ -1,0 +1,6 @@
+late_events_in_window,zone_windows,requests_counted_pct,price_equal_pct,price_mean_abs_error
+0%,18,100.0,100.0,0.0
+0-10%,187,93.8,76.5,0.02
+10-20%,107,91.2,49.5,0.082
+20-30%,14,89.3,64.3,0.105
+>30%,4,88.7,100.0,0.0

@@ -1,0 +1,6 @@
+phase,late_pct,dup_pct,zone_windows,events_sent,duplicates_sent,late_sent,late_rows_dropped_by_spark,windows_over_counted,requests_correct_pct,drivers_correct_pct
+clean,0.0,0.0,20,2631,0,0,0,0,100.0,100.0
+duplicates 20%,0.0,20.0,70,3117,517,0,0,0,100.0,100.0
+late 10%,10.0,0.0,80,2584,0,251,176,0,100.0,100.0
+late 25%,25.0,0.0,70,2593,0,624,447,0,100.0,100.0
+late 10% + dup 10%,10.0,10.0,80,2894,281,283,263,0,100.0,100.0

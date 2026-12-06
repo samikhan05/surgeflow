@@ -1,0 +1,8 @@
+{
+  "zone_windows": 330,
+  "windows_over_counted": 0,
+  "requests_correct_pct": 100.0,
+  "requests_counted_of_all_pct": 92.87,
+  "target_price_equal_to_perfect_pct": 68.8,
+  "price_mean_abs_error": 0.042
+}
