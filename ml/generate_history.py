@@ -50,6 +50,7 @@ class ScenarioScheduler:
     def __init__(self, rng, rain_prob, event_prob):
         self.rng, self.rain_prob, self.event_prob = rng, rain_prob, event_prob
         self.rain_left = 0
+        self.rain_zones, self.rain_intensity = [], "heavy"
         self.event_left = 0
         self.event_zone = None
 
@@ -58,6 +59,9 @@ class ScenarioScheduler:
             self.rain_left -= 1
         elif self.rng.random() < self.rain_prob:
             self.rain_left = self.rng.randint(1, 4)
+            # half of the showers cover the whole city, the others only a few neighbouring zones
+            self.rain_zones = [] if self.rng.random() < 0.5 else self.rng.sample(ZONE_NAMES, self.rng.randint(2, 5))
+            self.rain_intensity = self.rng.choice(["light", "heavy"])
         if self.event_left > 0:
             self.event_left -= 1
             if self.event_left == 0:
@@ -65,7 +69,8 @@ class ScenarioScheduler:
         elif 10 <= hour <= 21 and self.rng.random() < self.event_prob:
             self.event_left = self.rng.randint(2, 3)
             self.event_zone = self.rng.choice(ZONE_NAMES)
-        return {"weather": "rain" if self.rain_left > 0 else "clear", "event_zone": self.event_zone}
+        return {"weather": "rain" if self.rain_left > 0 else "clear", "rain_zones": self.rain_zones,
+                "rain_intensity": self.rain_intensity, "event_zone": self.event_zone}
 
 
 def run(days, seed, out, rain_prob=0.08, event_prob=0.06, scenarios=True, window_sec=60, slide_sec=10,

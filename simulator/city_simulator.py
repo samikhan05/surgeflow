@@ -14,7 +14,11 @@ Realistic behaviour:
     and cancel if nobody comes in a few minutes
   - idle drivers look at the surge map and drive towards zones with higher prices
     (this closes the loop: surge pricing pulls supply to where demand is)
-  - weather (rain), special events, rush-hour override via runtime/control.json
+  - every car has a real position: it parks at a spot in its zone, drives to the rider's pickup point,
+    then to the drop-off point (straight line). Heartbeats carry the current route leg, so the
+    dashboard can move the cars smoothly on the map between heartbeats.
+  - weather (rain in the whole city or only in some zones), special events, rush-hour override
+    via runtime/control.json
   - test features: late events, duplicate events, adjustable event rate
 
 Examples:
@@ -41,8 +45,9 @@ import numpy as np
 
 from config import (CITY_SPEED_KMH, CONTROL_FILE, DEFAULT_CONTROL, DEMAND_PROFILES, DRIVER_SUPPLY,
                     EVENT_DEMAND_BOOST, HEARTBEAT_SEC, KAFKA_BOOTSTRAP, PICKUP_MIN, PRICE_ELASTICITY,
-                    RIDER_PATIENCE_MIN, ROAD_FACTOR, SAME_ZONE_TRIP_KM, STATUS_FILE, TOPIC_DRIVERS,
+                    RIDER_PATIENCE_MIN, SAME_ZONE_TRIP_KM, STATUS_FILE, TOPIC_DRIVERS,
                     TOPIC_PRICES, TOPIC_REQUESTS, WEATHER, ZONE_NAMES, ZONES)
+from geo import interpolate, random_point, road_km
 
 PROJECT_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 warnings.filterwarnings("ignore", message=".*does not implement kafka.serializer.*")   # kafka-python 3 notice
@@ -70,20 +75,9 @@ def supply_share(hour):
     return min(1.0, daily_curve(DRIVER_SUPPLY, hour))
 
 
-def haversine_km(a, b):
-    lat1, lon1, lat2, lon2 = map(math.radians, (a["lat"], a["lon"], b["lat"], b["lon"]))
-    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
-    return 2 * 6371 * math.asin(math.sqrt(h))
-
-
-# Road distance between zone centres in km
-ROAD_KM = {a: {b: haversine_km(ZONES[a], ZONES[b]) * ROAD_FACTOR for b in ZONE_NAMES} for a in ZONE_NAMES}
-
-
-def jitter_location(zone):
-    """Random point near the zone centre (about +-700 m)."""
-    z = ZONES[zone]
-    return round(z["lat"] + random.uniform(-0.006, 0.006), 6), round(z["lon"] + random.uniform(-0.006, 0.006), 6)
+# Road distance between zone centres in km (straight line x ROAD_FACTOR, see geo.road_km)
+ROAD_KM = {a: {b: road_km(ZONES[a]["lat"], ZONES[a]["lon"], ZONES[b]["lat"], ZONES[b]["lon"]) for b in ZONE_NAMES}
+           for a in ZONE_NAMES}
 
 
 def project_path(path):
@@ -271,6 +265,7 @@ class City:
         # Drivers: each has a home zone (spread by driver_share). Only part of them are online at the start.
         shares = np.array([ZONES[z]["driver_share"] for z in ZONE_NAMES], dtype=float)
         homes = self.rng.choice(ZONE_NAMES, size=args.drivers, p=shares / shares.sum())
+        self.home_count = {z: int((homes == z).sum()) for z in ZONE_NAMES}
         n_online = self.target_online(self.sim_hour(now))
         online_ids = set(random.sample(range(args.drivers), n_online))
         self.drivers = []
@@ -282,6 +277,8 @@ class City:
                 "status": "available" if i in online_ids else "offline",
                 "busy_until": 0.0,
                 "dest": None,
+                "spot": random_point(str(home)),   # where the car is parked while free
+                "legs": [],                        # route while busy: [{from, to, start, end}, ...]
                 # stagger heartbeats so drivers don't all report at the same second
                 "next_hb": now + random.uniform(0, args.heartbeat_sec),
             })
@@ -290,7 +287,7 @@ class City:
         # Prices the riders/drivers currently see (updated from the surge-prices topic)
         self.prices = {z: 1.0 for z in ZONE_NAMES}
         self.prices_at = 0.0
-        # Riders waiting for a driver: zone -> queue of "give up" times
+        # Riders waiting for a driver: zone -> queue of (give-up time, pickup point)
         self.waiting = {z: deque() for z in ZONE_NAMES}
         self.stats = {"requests": 0, "accepted": 0, "declined": 0, "matched": 0, "cancelled": 0,
                       "driver_events": 0, "late": 0, "dups": 0, "sent": 0}
@@ -311,30 +308,55 @@ class City:
         # if the pricing engine is silent for a minute, apps fall back to the normal fare
         return self.prices[zone] if now - self.prices_at < 60 else 1.0
 
-    # ---- travel ----
-    def drive_minutes(self, km):
-        return km / CITY_SPEED_KMH * 60 * WEATHER[self.control["weather"]]["trip_time"]
+    # ---- weather ----
+    def rain_effect(self, zone):
+        """Weather effects in one zone. Rain only counts where it rains (rain_zones empty = whole city)."""
+        c = self.control
+        if c.get("weather") != "rain":
+            return WEATHER["clear"]
+        zones = c.get("rain_zones") or []
+        if zones and zones != "all" and zone not in zones:
+            return WEATHER["clear"]
+        return WEATHER["light_rain" if c.get("rain_intensity") == "light" else "rain"]
 
-    def trip_seconds(self, origin, dest):
+    def is_raining(self, zone):
+        return self.rain_effect(zone) is not WEATHER["clear"]
+
+    # ---- travel ----
+    @staticmethod
+    def drive_minutes(km, trip_time=1.0):
+        return km / CITY_SPEED_KMH * 60 * trip_time
+
+    def slow_factor(self, origin, dest):
+        """Traffic is slower if it rains where the trip starts or ends."""
+        return max(self.rain_effect(origin)["trip_time"], self.rain_effect(dest)["trip_time"])
+
+    def trip_parts(self, origin, dest):
+        """Real seconds for (driving to the rider, driving the trip, drop-off/payment)."""
         km = ROAD_KM[origin][dest] if origin != dest else random.uniform(*SAME_ZONE_TRIP_KM)
-        minutes = random.uniform(*PICKUP_MIN) + self.drive_minutes(km) * random.uniform(0.9, 1.2) + 2
-        return minutes * self.real_sec_per_sim_min
+        slow = self.slow_factor(origin, dest)
+        pickup = random.uniform(*PICKUP_MIN)
+        drive = self.drive_minutes(km, slow) * random.uniform(0.9, 1.2)
+        return pickup * self.real_sec_per_sim_min, drive * self.real_sec_per_sim_min, 2 * self.real_sec_per_sim_min
 
     def travel_seconds(self, origin, dest):
-        return self.drive_minutes(ROAD_KM[origin][dest]) * self.real_sec_per_sim_min
+        return self.drive_minutes(ROAD_KM[origin][dest], self.slow_factor(origin, dest)) * self.real_sec_per_sim_min
 
     # ---- demand & supply ----
     def expected_requests(self, zone, hour, dt):
         z = ZONES[zone]
         rate = z["base_rate"] * demand_multiplier(z["type"], hour)
-        rate *= WEATHER[self.control["weather"]]["demand"]
+        rate *= self.rain_effect(zone)["demand"]
         if self.control.get("event_zone") == zone:
             rate *= EVENT_DEMAND_BOOST
         return rate * float(self.control["rate_scale"]) * dt
 
     def target_online(self, hour):
-        share = supply_share(hour) * WEATHER[self.control["weather"]]["supply"]
-        return int(round(self.args.drivers * min(1.0, max(0.1, share))))
+        """Drivers that want to work now. In rainy zones some drivers stay home."""
+        share = supply_share(hour)
+        total = sum(n * min(1.0, max(0.1, share * self.rain_effect(z)["supply"]))
+                    for z, n in self.home_count.items())
+        return int(round(total))
 
     def pick_destination(self, origin, hour):
         """Mornings -> offices/commercial, evenings -> residential. Closer zones are more likely."""
@@ -370,20 +392,43 @@ class City:
                 recorder.write(json.dumps({"topic": topic, **event}) + "\n")
             self.stats["sent"] += 1
 
+    # ---- car positions ----
+    @staticmethod
+    def current_leg(d, t):
+        """The route leg the driver is on at time t (or the next one if waiting, e.g. at pickup)."""
+        for leg in d["legs"]:
+            if t <= leg["end"]:
+                return leg
+        return d["legs"][-1] if d["legs"] else None
+
+    def position(self, d, t):
+        leg = self.current_leg(d, t)
+        if leg is None:
+            return d["spot"]
+        return interpolate(leg["from"], leg["to"], (t - leg["start"]) / max(leg["end"] - leg["start"], 1e-6))
+
     def heartbeat(self, d, now, sink, recorder):
         t, is_late = self.make_event_time(now)
-        lat, lon = jitter_location(d["zone"])
-        self.emit(sink, recorder, TOPIC_DRIVERS, d["zone"], {
+        lat, lon = self.position(d, t)
+        event = {
             "event_id": str(uuid.uuid4()),
             "event_type": "driver_location",
             "driver_id": d["id"],
             "zone": d["zone"],
             "status": d["status"],
-            "lat": lat, "lon": lon,
+            "lat": round(lat, 6), "lon": round(lon, 6),
             "event_time_ms": int(t * 1000),
             "city_hour": round(self.sim_hour(t), 3),
             "is_late": is_late,
-        })
+        }
+        leg = self.current_leg(d, t) if d["status"] in ("on_trip", "repositioning") else None
+        if leg is not None:
+            # extra fields for the live map (the pricing engine ignores them)
+            event.update({"dest_zone": d["dest"],
+                          "from_lat": leg["from"][0], "from_lon": leg["from"][1],
+                          "to_lat": leg["to"][0], "to_lon": leg["to"][1],
+                          "leg_start_ms": int(leg["start"] * 1000), "leg_end_ms": int(leg["end"] * 1000)})
+        self.emit(sink, recorder, TOPIC_DRIVERS, d["zone"], event)
         self.stats["driver_events"] += 1
 
     # ---- one simulation step ----
@@ -396,6 +441,7 @@ class City:
         for d in self.drivers:
             if d["status"] in ("on_trip", "repositioning") and d["busy_until"] <= now:
                 d["status"], d["zone"], d["dest"] = "available", d["dest"], None
+                d["spot"], d["legs"] = d["legs"][-1]["to"], []     # park at the drop-off point
 
         # 2. Driver shifts: drivers log in / out so the online count follows the daily supply curve
         self._shift_budget += self.args.drivers * 0.01 * dt          # at most 1% of drivers per second
@@ -405,12 +451,18 @@ class City:
         if changes:
             self._shift_budget -= changes
             if gap > 0:
-                for d in random.sample([d for d in self.drivers if d["status"] == "offline"], changes):
+                offline = [d for d in self.drivers if d["status"] == "offline"]
+                random.shuffle(offline)
+                offline.sort(key=lambda d: self.is_raining(d["home"]))     # dry homes log in first
+                for d in offline[:changes]:
                     d["status"], d["zone"] = "available", d["home"]
+                    d["spot"], d["legs"] = random_point(d["home"]), []
                     d["next_hb"] = now + random.uniform(0, self.args.heartbeat_sec)
             else:
                 idle = [d for d in online if d["status"] == "available"]
-                for d in random.sample(idle, min(changes, len(idle))):
+                random.shuffle(idle)
+                idle.sort(key=lambda d: not self.is_raining(d["zone"]))   # drivers in the rain log off first
+                for d in idle[:changes]:
                     d["status"] = "offline"
                     self.heartbeat(d, now, sink, recorder)            # last message: "I'm offline"
         self._shift_budget = min(self._shift_budget, 5.0)
@@ -430,10 +482,12 @@ class City:
                 if target != here:
                     d["status"], d["dest"] = "repositioning", target
                     d["busy_until"] = now + self.travel_seconds(here, target)
+                    d["legs"] = [{"from": d["spot"], "to": random_point(target),
+                                  "start": now, "end": d["busy_until"]}]
 
         # 4. Waiting riders who ran out of patience cancel
         for zone, queue in self.waiting.items():
-            keep = deque(t for t in queue if t > now)
+            keep = deque(r for r in queue if r[0] > now)
             self.stats["cancelled"] += len(queue) - len(keep)
             self.waiting[zone] = keep
 
@@ -444,7 +498,7 @@ class City:
             for _ in range(n):
                 accepted = random.random() < math.exp(-self.args.elasticity * (price - 1))
                 t, is_late = self.make_event_time(now)
-                lat, lon = jitter_location(zone)
+                lat, lon = random_point(zone)
                 self.emit(sink, recorder, TOPIC_REQUESTS, zone, {
                     "event_id": str(uuid.uuid4()),
                     "event_type": "ride_request",
@@ -461,7 +515,7 @@ class City:
                 if accepted:
                     self.stats["accepted"] += 1
                     patience = random.uniform(*RIDER_PATIENCE_MIN) * self.real_sec_per_sim_min
-                    self.waiting[zone].append(now + patience)
+                    self.waiting[zone].append((now + patience, (lat, lon)))
                 else:
                     self.stats["declined"] += 1
 
@@ -473,10 +527,15 @@ class City:
         for zone, queue in self.waiting.items():
             random.shuffle(free[zone])
             while queue and free[zone]:
-                queue.popleft()
+                _, pickup_point = queue.popleft()
                 d = free[zone].pop()
                 d["dest"] = self.pick_destination(zone, hour)
-                d["status"], d["busy_until"] = "on_trip", now + self.trip_seconds(zone, d["dest"])
+                to_rider, drive, drop_off = self.trip_parts(zone, d["dest"])
+                d["status"], d["busy_until"] = "on_trip", now + to_rider + drive + drop_off
+                # leg 1: drive to the rider | leg 2: drive the rider to a point in the destination zone
+                d["legs"] = [{"from": d["spot"], "to": pickup_point, "start": now, "end": now + to_rider},
+                             {"from": pickup_point, "to": random_point(d["dest"]),
+                              "start": now + to_rider, "end": now + to_rider + drive}]
                 self.stats["matched"] += 1
 
         # 7. Driver heartbeats (location + status) from every online driver
@@ -507,6 +566,8 @@ def write_status(path, city, hour, events_per_sec, failures):
             "updated_at": time.time(),
             "sim_hour": round(hour, 3),
             "weather": city.control["weather"],
+            "rain_zones": city.control.get("rain_zones") or [],
+            "rain_intensity": city.control.get("rain_intensity", "heavy"),
             "event_zone": city.control.get("event_zone"),
             "fixed_hour": city.control.get("fixed_hour"),
             "rate_scale": city.control["rate_scale"],
@@ -609,7 +670,9 @@ def main():
                 dc = city.driver_counts()
                 s, c = city.stats, city.control
                 waiting = sum(len(q) for q in city.waiting.values())
-                print(f"🕒 {int(hour):02d}:{int((hour % 1) * 60):02d} | {c['weather']:<5} | "
+                weather = c["weather"] if c["weather"] != "rain" or not c.get("rain_zones") \
+                    else f"rain in {len(c['rain_zones'])} zones"
+                print(f"🕒 {int(hour):02d}:{int((hour % 1) * 60):02d} | {weather:<5} | "
                       f"event={c['event_zone'] or '-':<10} | {rate:6.1f} ev/s | "
                       f"drivers online {len(city.drivers) - dc['offline']:3d} free {dc['available']:3d} "
                       f"moving {dc['repositioning']:3d} | requests={s['requests']} declined={s['declined']} "
