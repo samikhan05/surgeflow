@@ -1,16 +1,17 @@
 """Driver page: personal advice for one driver - which NEARBY zone pays more, based on the driver's position."""
 
 import pandas as pd
-import pydeck as pdk
 import streamlit as st
 
 from advisor import MAX_ETA_MIN, best_moves, driver_options
 from common import STATUS_STYLE, ZONE_NAMES, get_city_feed, load_prices, rain_zones_of, read_control
 from config import AVG_TRIP_KM, FARE_BASE_PKR, FARE_PER_KM_PKR, FUEL_PKR_PER_KM, ZONES
 from geo import zone_at
-from live_map import CAR_STYLE, build_deck, live_cars, view_state
+from live_map import CAR_STYLE, arrow, live_cars, pin, show_map
 
-MODES = ["🚗 A driver in the city", "📍 A location (zone)"]
+NO_REQUESTS = pd.DataFrame(columns=["lat", "lon", "accepted", "color", "tip"])
+
+MODES = ["A driver in the city", "A location (zone)"]
 
 
 def pick_random_free():
@@ -97,28 +98,15 @@ def advice():
         for i, o in enumerate(best[:2]):
             suggestion_card(o, i, here)
     with right:
-        layers = []
-        targets = pd.DataFrame([{"from_lon": lon, "from_lat": lat, "to_lon": ZONES[o["zone"]]["lon"],
-                                 "to_lat": ZONES[o["zone"]]["lat"], "best": i == 0,
-                                 "color": [34, 197, 94, 255] if i == 0 else [251, 146, 60, 200],
-                                 "width": 5 if i == 0 else 2.5,
-                                 "tip": f"<b>{here} → {o['zone']}</b><br/>{o['eta_min']} min · "
-                                        f"+PKR {o['gain_pkr']:,}"} for i, o in enumerate(best)])
-        if not targets.empty:
-            layers.append(pdk.Layer("ArcLayer", targets, id="advice", get_source_position=["from_lon", "from_lat"],
-                                    get_target_position=["to_lon", "to_lat"], get_source_color="color",
-                                    get_target_color="color", get_width="width", width_units="'pixels'",
-                                    get_height=0.5, pickable=True))
-        me = pd.DataFrame([{"lon": lon, "lat": lat, "tip": f"<b>{title}</b><br/>in {here}"}])
-        layers.append(pdk.Layer("ScatterplotLayer", me, id="me", get_position=["lon", "lat"],
-                                get_fill_color=[255, 255, 255, 60], get_line_color=[255, 255, 255, 255],
-                                stroked=True, filled=True, get_radius=500, radius_min_pixels=12,
-                                line_width_min_pixels=3, pickable=True))
+        arrows = [arrow((lat, lon), (ZONES[o["zone"]]["lat"], ZONES[o["zone"]]["lon"]),
+                        [34, 197, 94, 255] if i == 0 else [251, 146, 60, 200], 5 if i == 0 else 2.5,
+                        f"<b>{here} → {o['zone']}</b><br/>{o['eta_min']} min · +PKR {o['gain_pkr']:,}")
+                  for i, o in enumerate(best)]
+        me = pin((lat, lon), [255, 255, 255, 255], size=14, ring=True, tip=f"<b>{title}</b><br/>in {here}")
         dim = cars.assign(color=[[148, 163, 184, 120]] * len(cars)) if not cars.empty else cars
-        deck = build_deck(latest, forecast, dim, pd.DataFrame(columns=["lat", "lon", "accepted", "color", "tip"]),
-                          focus_zone=here, rain_zones=rain, extra_layers=layers, show_requests=False,
-                          view=view_state(lat=lat, lon=lon, zoom=11.2))
-        st.pydeck_chart(deck, height=520, key="driver_map")
+        show_map(latest, forecast, dim, NO_REQUESTS, key="driver_map", focus_zone=here, rain_zones=rain,
+                 arrows=arrows, pins=[me], view=(lat, lon, 11.2), height=520,
+                 view_key=f"{title}>{best[0]['zone'] if best else here}")
         st.caption("White ring = this driver · green arrow = best move · grey dots = other cars")
 
     st.markdown("#### All zones from here")

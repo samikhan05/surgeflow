@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- Tiny Streamlit component: tells the dashboard if this browser can draw the WebGL street map. -->
+<html>
+<body style="margin:0;background:transparent">
+<div id="m" style="font:13px/1.45 'Source Sans Pro',sans-serif;color:#94a3b8"></div>
+<script>
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
+  }
+  const ok = !!document.createElement("canvas").getContext("webgl2");   // deck.gl 9 needs WebGL 2
+  document.getElementById("m").innerHTML = ok
+    ? "<span style='color:#22c55e'>&#9679;</span> WebGL on: the 3D map is available too."
+    : "<span style='color:#f97316'>&#9679;</span> WebGL is off in this browser: street map only. "
+      + "For 3D in Chrome: chrome://flags/#ignore-gpu-blocklist &rarr; Enabled.";
+  send("streamlit:componentReady", {apiVersion: 1});
+  // report our height whenever the text wraps differently (the sidebar width is known only after layout)
+  const fit = () => send("streamlit:setFrameHeight", {height: document.getElementById("m").offsetHeight + 6});
+  new ResizeObserver(fit).observe(document.body);
+  window.addEventListener("load", fit);
+  setTimeout(fit, 300);
+  send("streamlit:setComponentValue", {value: ok, dataType: "json"});
+</script>
+</body>
+</html>

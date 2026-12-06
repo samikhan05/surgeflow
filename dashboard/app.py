@@ -31,19 +31,19 @@ st.logo(os.path.join(ASSETS, "logo.svg"), size="large", icon_image=os.path.join(
 
 # Keep choices when switching pages (Streamlit forgets widget values of pages that are not shown)
 for key in ("focus_zone", "focus_driver", "pickup", "dropoff", "driver_mode", "driver_zone",
-            "map_3d", "map_moves", "map_trips", "map_requests"):
+            "map_moves", "map_trips", "map_requests", "map_kind", "map_look"):
     if key in st.session_state:
         st.session_state[key] = st.session_state[key]
 
 sidebar()
 pages = [
-    st.Page(live_city.page, title="Live City", icon="🗺️", default=True),
-    st.Page(driver.page, title="Driver", icon="🚗", url_path="driver"),
-    st.Page(rider.page, title="Rider", icon="🙋", url_path="rider"),
-    st.Page(forecast.page, title="Forecast", icon="🔮", url_path="forecast"),
-    st.Page(health.page, title="System Health", icon="🩺", url_path="health"),
-    st.Page(results.page, title="Test Results", icon="🧪", url_path="results"),
-    st.Page(how.page, title="How it Works", icon="⚙️", url_path="how"),
+    st.Page(live_city.page, title="Live City", default=True),
+    st.Page(driver.page, title="Driver", url_path="driver"),
+    st.Page(rider.page, title="Rider", url_path="rider"),
+    st.Page(forecast.page, title="Forecast", url_path="forecast"),
+    st.Page(health.page, title="System Health", url_path="health"),
+    st.Page(results.page, title="Test Results", url_path="results"),
+    st.Page(how.page, title="How it Works", url_path="how"),
 ]
 nav = st.navigation(pages, position="top")
 st.fragment(run_every=2)(topbar)()

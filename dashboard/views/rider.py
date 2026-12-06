@@ -5,14 +5,15 @@ import re
 
 import pandas as pd
 import plotly.graph_objects as go
-import pydeck as pdk
 import streamlit as st
 
 from advisor import drive_min, fare_pkr, trip_km, wait_or_book
 from common import STATUS_STYLE, ZONE_NAMES, get_city_feed, load_prices, rain_zones_of, read_control
 from config import FARE_BASE_PKR, FARE_MIN_PKR, FARE_PER_KM_PKR, PRICE_ELASTICITY, ZONES
 from geo import road_km
-from live_map import build_deck, live_cars, view_state
+from live_map import arrow, live_cars, pin, show_map
+
+NO_REQUESTS = pd.DataFrame(columns=["lat", "lon", "accepted", "color", "tip"])
 
 
 def swap():
@@ -92,30 +93,18 @@ def quote():
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
     with right:
         a, b = ZONES[pickup], ZONES[dropoff]
-        trip = pd.DataFrame([{"from_lon": a["lon"], "from_lat": a["lat"], "to_lon": b["lon"], "to_lat": b["lat"],
-                              "tip": f"<b>{pickup} → {dropoff}</b><br/>{km:.1f} km · {trip_min:.0f} min"}])
-        pins = pd.DataFrame([{"lon": a["lon"], "lat": a["lat"], "color": [34, 197, 94, 255], "tip": f"Pickup: {pickup}"},
-                             {"lon": b["lon"], "lat": b["lat"], "color": [229, 72, 77, 255], "tip": f"Drop-off: {dropoff}"}])
-        layers = [pdk.Layer("ArcLayer", trip, id="trip", get_source_position=["from_lon", "from_lat"],
-                            get_target_position=["to_lon", "to_lat"], get_source_color=[34, 197, 94, 255],
-                            get_target_color=[229, 72, 77, 255], get_width=5, width_units="'pixels'", pickable=True),
-                  pdk.Layer("ScatterplotLayer", pins, id="pins", get_position=["lon", "lat"], get_fill_color="color",
-                            get_line_color=[255, 255, 255, 255], stroked=True, get_radius=300,
-                            radius_min_pixels=8, line_width_min_pixels=2, pickable=True)]
+        arrows = [arrow((a["lat"], a["lon"]), (b["lat"], b["lon"]), [34, 197, 94, 255], 5,
+                        f"<b>{pickup} → {dropoff}</b><br/>{km:.1f} km · {trip_min:.0f} min", color_to=[229, 72, 77, 255])]
+        pins = [pin((a["lat"], a["lon"]), [34, 197, 94, 255], 9, tip=f"Pickup: {pickup}"),
+                pin((b["lat"], b["lon"]), [229, 72, 77, 255], 9, tip=f"Drop-off: {dropoff}")]
         if car is not None:
-            line = pd.DataFrame([{"lon": car["lon"], "lat": car["lat"], "to_lon": a["lon"], "to_lat": a["lat"]}])
-            layers.append(pdk.Layer("LineLayer", line, id="driver_line", get_source_position=["lon", "lat"],
-                                    get_target_position=["to_lon", "to_lat"], get_color=[255, 255, 255, 200],
-                                    get_width=2, width_units="'pixels'"))
-            layers.append(pdk.Layer("ScatterplotLayer", line, id="driver", get_position=["lon", "lat"],
-                                    get_fill_color=[34, 197, 94, 255], get_line_color=[255, 255, 255, 255],
-                                    stroked=True, get_radius=200, radius_min_pixels=7, line_width_min_pixels=2))
+            arrows.append(arrow((car["lat"], car["lon"]), (a["lat"], a["lon"]), [255, 255, 255, 200], 2,
+                                f"Nearest free driver {car['driver_id']}", arc=False))
+            pins.append(pin((car["lat"], car["lon"]), [34, 197, 94, 255], 7, tip=f"Driver {car['driver_id']}"))
         mid_lat, mid_lon = (a["lat"] + b["lat"]) / 2, (a["lon"] + b["lon"]) / 2
         zoom = 12.0 if km < 4 else (11.0 if km < 12 else 10.2)
-        deck = build_deck(latest, forecast, cars, pd.DataFrame(columns=["lat", "lon", "accepted", "color", "tip"]),
-                          focus_zone=pickup, rain_zones=rain, extra_layers=layers, show_requests=False,
-                          view=view_state(lat=mid_lat, lon=mid_lon, zoom=zoom))
-        st.pydeck_chart(deck, height=470, key="rider_map")
+        show_map(latest, forecast, cars, NO_REQUESTS, key="rider_map", focus_zone=pickup, rain_zones=rain,
+                 arrows=arrows, pins=pins, view=(mid_lat, mid_lon, zoom), height=470, view_key=f"{pickup}>{dropoff}")
         st.caption("Green = pickup · red = drop-off · white line = nearest free driver coming to you")
 
 

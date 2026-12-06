@@ -6,11 +6,15 @@ CityFeed   : background thread that reads the Kafka topics 'driver-locations' an
 car_frame  : where every car is NOW. Moving cars are placed along their route leg
              (the simulator sends start/end point and start/end time), so they move smoothly
              between heartbeats instead of jumping every 5 s.
-build_deck : the pydeck map - zone areas coloured by price, cars by status, ride requests,
-             and lines that show drivers driving towards surge zones.
+show_map   : the city map - zone areas coloured by price, cars by status, ride requests,
+             lines for drivers driving towards surge, arrows and pins. Two ways to draw it:
+             - street map (Leaflet, assets/leaflet_map/): real map tiles like Google Maps
+               (light / dark / satellite), works in every browser, cars glide between updates
+             - 3D map (pydeck / deck.gl): price towers, needs WebGL in the browser
 """
 
 import json
+import math
 import os
 import sys
 import threading
@@ -19,11 +23,15 @@ from collections import deque
 
 import pandas as pd
 import pydeck as pdk
+import streamlit as st
+import streamlit.components.v1 as components
 
 PROJECT_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROJECT_HOME, "simulator"))
 from config import HEARTBEAT_SEC, TOPIC_DRIVERS, TOPIC_REQUESTS, ZONE_NAMES, ZONES  # noqa: E402
 from geo import ZONE_POLYGONS  # noqa: E402
+
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 REQUEST_SHOW_SEC = 15                    # a ride request stays on the map this long (15 s = 15 city minutes)
 DRIVER_TIMEOUT_SEC = 3 * HEARTBEAT_SEC   # no heartbeat for this long -> car disappears from the map
@@ -89,8 +97,9 @@ def car_frame(drivers, now_ms):
         if e["status"] == "offline" or now_ms - e["produced_at_ms"] > DRIVER_TIMEOUT_SEC * 1000:
             continue
         lat, lon = e["lat"], e["lon"]
-        to_lat = to_lon = None
+        to_lat = to_lon = from_lat = from_lon = leg_start = leg_end = None
         if "to_lat" in e:
+            from_lat, from_lon, leg_start, leg_end = e["from_lat"], e["from_lon"], e["leg_start_ms"], e["leg_end_ms"]
             span = max(e["leg_end_ms"] - e["leg_start_ms"], 1)
             frac = min(1.0, max(0.0, (now_ms - e["leg_start_ms"]) / span))
             lat = e["from_lat"] + (e["to_lat"] - e["from_lat"]) * frac
@@ -100,10 +109,11 @@ def car_frame(drivers, now_ms):
         where = f"→ {e['dest_zone']}" if e.get("dest_zone") else f"in {e['zone']}"
         rows.append({"driver_id": e["driver_id"], "status": e["status"], "zone": e["zone"],
                      "dest_zone": e.get("dest_zone"), "lat": lat, "lon": lon, "to_lat": to_lat, "to_lon": to_lon,
+                     "from_lat": from_lat, "from_lon": from_lon, "leg_start_ms": leg_start, "leg_end_ms": leg_end,
                      "color": style["color"] + [255],
                      "tip": f"<b>🚗 {e['driver_id']}</b><br/>{style['label']} {where}"})
     return pd.DataFrame(rows, columns=["driver_id", "status", "zone", "dest_zone", "lat", "lon", "to_lat",
-                                       "to_lon", "color", "tip"])
+                                       "to_lon", "from_lat", "from_lon", "leg_start_ms", "leg_end_ms", "color", "tip"])
 
 
 def request_frame(requests, now_ms):
@@ -171,26 +181,37 @@ def zone_frame(latest, forecast, focus_zone, rain_zones=()):
     return pd.DataFrame(rows)
 
 
-def view_state(show_3d=False, lat=33.625, lon=73.075, zoom=10.4):
-    return pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom,
-                         pitch=45 if show_3d else 0, bearing=-15 if show_3d else 0)
+DEFAULT_VIEW = (33.625, 73.075, 10.4)       # (lat, lon, zoom) that shows the whole city
 
 
-def moves_layer(moves):
-    """Arrows (arcs) for suggested driver moves between zones: thicker = more drivers."""
-    rows = [{"from_lon": ZONES[m["from"]]["lon"], "from_lat": ZONES[m["from"]]["lat"],
-             "to_lon": ZONES[m["to"]]["lon"], "to_lat": ZONES[m["to"]]["lat"],
-             "width": 2 + 1.2 * min(m["drivers"], 8),
-             "tip": f"<b>Suggested move</b><br/>{m['drivers']} free driver(s): {m['from']} → {m['to']}<br/>"
-                    f"{m['eta_min']} city min · about +PKR {m['gain_pkr']:,} on the next trip"} for m in moves]
-    return pdk.Layer("ArcLayer", pd.DataFrame(rows), id="moves", get_source_position=["from_lon", "from_lat"],
-                     get_target_position=["to_lon", "to_lat"], get_source_color=[251, 146, 60, 230],
-                     get_target_color=[229, 72, 77, 255], get_width="width", width_units="'pixels'",
-                     get_height=0.6, pickable=True)
+def arrow(frm, to, color, width=3, tip="", arc=True, color_to=None):
+    """An arrow for show_map: frm/to = (lat, lon), color = [r, g, b, a]."""
+    return {"from": frm, "to": to, "color": color, "color_to": color_to or color, "width": width, "tip": tip,
+            "arc": arc}
 
 
+def pin(pos, color, size=9, ring=False, tip=""):
+    """A marker for show_map: pos = (lat, lon); ring = big see-through circle with a white border."""
+    return {"pos": pos, "color": color, "size": size, "ring": ring, "tip": tip}
+
+
+def move_arrows(moves):
+    """Arrows for suggested driver moves between zones: thicker = more drivers."""
+    return [arrow((ZONES[m["from"]]["lat"], ZONES[m["from"]]["lon"]), (ZONES[m["to"]]["lat"], ZONES[m["to"]]["lon"]),
+                  [251, 146, 60, 230], 2 + 1.2 * min(m["drivers"], 8),
+                  f"<b>Suggested move</b><br/>{m['drivers']} free driver(s): {m['from']} → {m['to']}<br/>"
+                  f"{m['eta_min']} city min · about +PKR {m['gain_pkr']:,} on the next trip",
+                  color_to=[229, 72, 77, 255]) for m in moves]
+
+
+def _lines(cars, show_trip_lines):
+    moving = cars[cars["to_lat"].notna()]
+    return moving if show_trip_lines else moving[moving["status"] == "repositioning"]
+
+
+# ---------------- 3D street map (pydeck / deck.gl, needs WebGL in the browser) ----------------
 def build_deck(latest, forecast, cars, requests, focus_zone=None, show_3d=False, show_trip_lines=False,
-               rain_zones=(), moves=(), extra_layers=(), view=None, show_cars=True, show_requests=True):
+               rain_zones=(), arrows=(), pins=(), view=DEFAULT_VIEW):
     zones = zone_frame(latest, forecast, focus_zone, rain_zones)
     layers = [
         pdk.Layer("PolygonLayer", zones, id="zones", get_polygon="polygon", get_fill_color="fill",
@@ -204,15 +225,7 @@ def build_deck(latest, forecast, cars, requests, focus_zone=None, show_3d=False,
         layers.append(pdk.Layer("PolygonLayer", rainy, id="rain", get_polygon="polygon",
                                 get_fill_color=[96, 165, 250, 70], get_line_color=[147, 197, 253, 220],
                                 get_line_width=2, line_width_units="'pixels'", stroked=True, filled=True))
-    if not show_cars:
-        cars = cars.iloc[0:0]
-    if not show_requests:
-        requests = requests.iloc[0:0]
-    moving = cars[cars["to_lat"].notna()]
-    if show_trip_lines:
-        lines = moving
-    else:
-        lines = moving[moving["status"] == "repositioning"]
+    lines = _lines(cars, show_trip_lines)
     if not lines.empty:
         layers.append(pdk.Layer("LineLayer", lines, id="routes", get_source_position=["lon", "lat"],
                                 get_target_position=["to_lon", "to_lat"],
@@ -224,19 +237,119 @@ def build_deck(latest, forecast, cars, requests, focus_zone=None, show_3d=False,
         pdk.Layer("ScatterplotLayer", cars, id="cars", get_position=["lon", "lat"], get_fill_color="color",
                   get_radius=110, radius_min_pixels=3.5, radius_max_pixels=9, stroked=True,
                   get_line_color=[15, 23, 42, 255], line_width_min_pixels=1, pickable=True),
-        pdk.Layer("TextLayer", zones, id="labels", get_position=["lon", "lat"], get_text="label",
-                  get_size=12, get_color=[255, 255, 255, 255], font_weight=700,
-                  font_family="'Helvetica Neue, Arial, sans-serif'",
-                  get_alignment_baseline="'center'", background=True,
-                  get_background_color=[15, 23, 42, 190], background_padding=[5, 2]),
     ]
-    if moves:
-        layers.insert(-1, moves_layer(moves))
-    layers[-1:-1] = list(extra_layers)
-    return pdk.Deck(layers=layers, initial_view_state=view or view_state(show_3d), map_provider="carto",
-                    map_style=pdk.map_styles.CARTO_DARK,
+    a = [{"from_lon": x["from"][1], "from_lat": x["from"][0], "to_lon": x["to"][1], "to_lat": x["to"][0],
+          "color": x["color"], "color_to": x["color_to"], "width": x["width"], "tip": x["tip"], "arc": x["arc"]}
+         for x in arrows]
+    arcs, straight = [r for r in a if r["arc"]], [r for r in a if not r["arc"]]
+    if arcs:
+        layers.append(pdk.Layer("ArcLayer", pd.DataFrame(arcs), id="arrows", get_source_position=["from_lon", "from_lat"],
+                                get_target_position=["to_lon", "to_lat"], get_source_color="color",
+                                get_target_color="color_to", get_width="width", width_units="'pixels'",
+                                get_height=0.6, pickable=True))
+    if straight:
+        layers.append(pdk.Layer("LineLayer", pd.DataFrame(straight), id="arrow_lines",
+                                get_source_position=["from_lon", "from_lat"], get_target_position=["to_lon", "to_lat"],
+                                get_color="color", get_width="width", width_units="'pixels'", pickable=True))
+    if pins:
+        p = pd.DataFrame([{"lat": x["pos"][0], "lon": x["pos"][1], "size": x["size"], "tip": x["tip"],
+                           "fill": (x["color"][:3] + [60]) if x["ring"] else x["color"],
+                           "line": [255, 255, 255, 255]} for x in pins])
+        layers.append(pdk.Layer("ScatterplotLayer", p, id="pins", get_position=["lon", "lat"], get_fill_color="fill",
+                                get_line_color="line", stroked=True, get_radius="size", radius_units="'pixels'",
+                                line_width_min_pixels=2, pickable=True))
+    layers.append(pdk.Layer("TextLayer", zones, id="labels", get_position=["lon", "lat"], get_text="label",
+                            get_size=12, get_color=[255, 255, 255, 255], font_weight=700,
+                            font_family="'Helvetica Neue, Arial, sans-serif'",
+                            get_alignment_baseline="'center'", background=True,
+                            get_background_color=[15, 23, 42, 190], background_padding=[5, 2]))
+    lat, lon, zoom = view
+    return pdk.Deck(layers=layers, map_provider="carto", map_style=pdk.map_styles.CARTO_DARK,
+                    initial_view_state=pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom,
+                                                     pitch=45 if show_3d else 0, bearing=-15 if show_3d else 0),
                     tooltip={"html": "{tip}", "style": {"backgroundColor": "#0f172a", "color": "#e2e8f0",
                                                         "fontSize": "13px", "borderRadius": "6px"}})
+
+
+# ---------------- Street map (Leaflet, real map tiles, works in every browser - no WebGL) ----------------
+leaflet_map = components.declare_component("leaflet_map", path=os.path.join(ASSETS, "leaflet_map"))
+MAP_LOOKS = {"Light (like Google Maps)": "light", "Dark": "dark", "Satellite": "satellite"}
+
+
+def _clean(v):
+    """JSON-safe value (no NaN, numpy numbers -> Python numbers)."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    return v.item() if hasattr(v, "item") else v
+
+
+def street_args(latest, forecast, cars, requests, focus_zone, show_trip_lines, rain_zones, arrows, pins, view,
+                height, tiles, view_key):
+    zones = zone_frame(latest, forecast, focus_zone, rain_zones)
+    line_ids = set(_lines(cars, show_trip_lines)["driver_id"]) if not cars.empty else set()
+    car_cols = ["driver_id", "zone", "lat", "lon", "to_lat", "to_lon", "from_lat", "from_lon",
+                "leg_start_ms", "leg_end_ms", "color", "tip"]
+    args = {
+        "zones": [{"zone": r.zone, "polygon": [[p[1], p[0]] for p in r.polygon], "fill": r.fill, "line": r.line,
+                   "lat": r.lat, "lon": r.lon, "label": r.label, "tip": r.tip, "rain": bool(r.rain)}
+                  for r in zones.itertuples()],
+        "cars": [dict({k: _clean(v) for k, v in zip(car_cols, row)}, line=row[0] in line_ids)
+                 for row in cars[car_cols].itertuples(index=False)],
+        "requests": [{"lat": _clean(r.lat), "lon": _clean(r.lon), "color": r.color, "tip": r.tip}
+                     for r in requests.itertuples()],
+        "arrows": [{"from": list(x["from"]), "to": list(x["to"]), "color_to": x["color_to"], "width": x["width"],
+                    "tip": x["tip"], "arc": x["arc"]} for x in arrows],
+        "pins": [{"pos": list(x["pos"]), "color": x["color"], "size": x["size"], "ring": x["ring"], "tip": x["tip"]}
+                 for x in pins],
+        "focus": focus_zone, "show_lines": True, "height": height, "tiles": tiles, "view_key": view_key,
+        "view": [view[0], view[1], view[2] + 1],           # Leaflet zoom = deck.gl zoom + 1 (256 px tiles)
+        "fit": None,
+    }
+    if view == DEFAULT_VIEW:          # whole city: fit all zone areas
+        lats = [p[1] for poly in ZONE_POLYGONS.values() for p in poly]
+        lons = [p[0] for poly in ZONE_POLYGONS.values() for p in poly]
+        args["fit"] = [[min(lats), min(lons)], [max(lats), max(lons)]]
+    else:                             # driver / rider: show every arrow and pin completely
+        pts = [p for x in arrows for p in (x["from"], x["to"])] + [x["pos"] for x in pins]
+        lats, lons = [p[0] for p in pts], [p[1] for p in pts]
+        if pts and max(max(lats) - min(lats), max(lons) - min(lons)) > 0.01:
+            pad = 0.012                                    # a little room around (about 1 km)
+            args["fit"] = [[min(lats) - pad, min(lons) - pad], [max(lats) + pad, max(lons) + pad]]
+    return args
+
+
+def map_mode():
+    """'street' (Leaflet, default) or '3d' (deck.gl, only if the browser has WebGL)."""
+    if st.session_state.get("map_kind") == "3D map" and st.session_state.get("webgl_ok") is not False:
+        return "3d"
+    return "street"
+
+
+def show_map(latest, forecast, cars, requests, *, key, focus_zone=None, rain_zones=(), arrows=(),
+             pins=(), view=DEFAULT_VIEW, show_trip_lines=False, height=560, on_click=None, view_key=None):
+    """Draw the city map: real street map (Leaflet) or the 3D map (deck.gl, needs WebGL)."""
+    mode = map_mode()
+    key = f"{key}_{mode}"
+    if mode == "street":
+        tiles = MAP_LOOKS.get(st.session_state.get("map_look"), "light")
+        value = leaflet_map(**street_args(latest, forecast, cars, requests, focus_zone, show_trip_lines, rain_zones,
+                                          arrows, pins, view, height, tiles, view_key or str(view)),
+                            key=key, default=None)
+        if on_click and value and value.get("t") != st.session_state.get(key + "_t"):
+            st.session_state[key + "_t"] = value["t"]           # handle every click only once
+            on_click(value["kind"], value["value"], value["zone"])
+    else:
+        deck = build_deck(latest, forecast, cars, requests, focus_zone, True, show_trip_lines, rain_zones,
+                          arrows, pins, view)
+
+        def handler():
+            objs = ((st.session_state.get(key) or {}).get("selection") or {}).get("objects") or {}
+            if objs.get("zones"):
+                on_click("zone", objs["zones"][0]["zone"], objs["zones"][0]["zone"])
+            elif objs.get("cars"):
+                on_click("car", objs["cars"][0]["driver_id"], objs["cars"][0]["zone"])
+        st.pydeck_chart(deck, height=height, key=key, on_select=handler if on_click else "ignore",
+                        selection_mode="single-object")
 
 
 def legend_html(cars, requests):

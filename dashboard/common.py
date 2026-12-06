@@ -15,13 +15,14 @@ from collections import deque
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 PROJECT_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROJECT_HOME, "simulator"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (CONTROL_FILE, DEFAULT_CONTROL, KAFKA_BOOTSTRAP, STATUS_FILE,  # noqa: E402
                     TOPIC_FORECAST, TOPIC_PRICES, ZONE_NAMES)
-from live_map import CityFeed  # noqa: E402
+from live_map import MAP_LOOKS, CityFeed  # noqa: E402
 
 warnings.filterwarnings("ignore", message=".*does not implement kafka.serializer.*")   # kafka-python 3 notice
 
@@ -289,9 +290,21 @@ def sidebar():
         st.slider("Late events %", 0.0, 30.0, step=1.0, key="late_pct", on_change=save_widgets)
         st.slider("Duplicate events %", 0.0, 30.0, step=1.0, key="dup_pct", on_change=save_widgets)
 
+    sb.markdown("**Map**")
+    with sb:
+        webgl_ok = webgl_check(key="webgl_ok", default=None)
+    sb.radio("Map", ["Street map", "3D map"], key="map_kind", horizontal=True, disabled=webgl_ok is False,
+             help="Street map: real map tiles, works in every browser. "
+                  "3D map: price towers, needs WebGL in the browser.")
+    sb.selectbox("Map look", list(MAP_LOOKS), key="map_look", disabled=st.session_state.get("map_kind") == "3D map")
+
     sb.divider()
     sb.caption(f"Price cap **{PRICE_CAP}x** · window 60 s, slide 10 s · watermark 60 s · "
                "**1 real minute = 1 city hour**")
+
+
+# Small browser-side component (assets/webgl_check/index.html): can this browser draw the WebGL street map?
+webgl_check = components.declare_component("webgl_check", path=os.path.join(ASSETS, "webgl_check"))
 
 
 # ----------------------------------------------------------------------------------
