@@ -1,0 +1,16 @@
+# SurgeFlow dashboard look (Streamlit reads this when started from the project folder)
+[theme]
+base = "dark"
+primaryColor = "#f97316"
+backgroundColor = "#0b1120"
+secondaryBackgroundColor = "#131c31"
+textColor = "#e2e8f0"
+borderColor = "#24304a"
+font = "sans-serif"
+
+[server]
+headless = true
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
