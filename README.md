@@ -19,7 +19,7 @@ SurgeFlow simulates a ride-hailing city with ride requests and moving drivers in
 - [Getting started](#getting-started)
 - [Running the tests](#running-the-tests)
 - [Project structure](#project-structure)
-- [Limitations and future work](#limitations-and-future-work)
+- [Limitations](#limitations)
 - [Team](#team)
 
 ---
@@ -311,19 +311,13 @@ surgeflow/
 
 ---
 
-## Limitations and future work
+## Limitations
 
-**Limitations**
 - The data is simulated; no real ride-hailing data was available. The ML model is trained on simulated days and checked live.
 - Everything runs on one machine with one Kafka broker. Real fault tolerance would need a multi-broker cluster with replication.
 - Prices are published ~7 s after a window closes. Events that arrive later still count in open windows, but cannot change a price already shown.
 - `total_drivers` uses approximate distinct counting (±3). It is informational only and not used for pricing.
 
-**Future work**
-- A multi-broker Kafka cluster and Spark on a cluster manager (YARN/Kubernetes)
-- Replay of a real public trip dataset (for example NYC TLC) next to the simulator
-- Weather and event data as model features, and a learned pricing policy
-- A mobile app for drivers and riders
 
 ---
 
