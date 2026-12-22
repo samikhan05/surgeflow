@@ -8,3 +8,5 @@ pydeck
 scikit-learn
 joblib
 matplotlib
+fastapi
+uvicorn
