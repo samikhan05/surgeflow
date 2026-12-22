@@ -1,4 +1,4 @@
-"""Live City page: KPIs, the live map with moving cars, zone details, alerts, driver moves and charts."""
+"""Live City page: KPIs, the live map with moving cars + zone table, zone details, alerts, driver moves, charts."""
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -7,20 +7,23 @@ import streamlit as st
 from advisor import city_plan
 from common import (PRICE_CAP, STATUS_STYLE, ZONE_NAMES, alerts, get_city_feed, load_prices, pill, rain_zones_of,
                     read_control, render_alerts, sim_status)
-from live_map import build_deck, free_cars_per_zone, legend_html, live_cars, price_color
+from live_map import free_cars_per_zone, legend_html, live_cars, move_arrows, price_color, show_map
 
 CHART_MARGIN = dict(l=10, r=10, t=30, b=10)
 
 
-def on_map_select():
-    """Click on the map: a zone -> zone details, a car -> remember it for the Driver page."""
-    state = st.session_state.get("live_map") or {}
-    objects = (state.get("selection") or {}).get("objects") or {}
-    if objects.get("zones"):
-        st.session_state.focus_zone = objects["zones"][0]["zone"]
-    if objects.get("cars"):
-        st.session_state.focus_driver = objects["cars"][0]["driver_id"]
-        st.session_state.focus_zone = objects["cars"][0]["zone"]
+def on_map_click(kind, value, zone):
+    """Click on the map: a zone -> zone details, a car -> also remember it for the Driver page."""
+    st.session_state.focus_zone = zone
+    if kind == "car":
+        st.session_state.focus_driver = value
+
+
+def keep_a_zone():
+    """Clicking the selected zone pill again would unselect it; keep the last zone instead."""
+    if st.session_state.get("focus_zone") is None:
+        st.session_state.focus_zone = st.session_state.get("last_zone", ZONE_NAMES[0])
+    st.session_state.last_zone = st.session_state.focus_zone
 
 
 def window_series(df, n=30):
@@ -54,7 +57,8 @@ def kpis():
     if status and status.get("accepted"):
         rate = status["cancelled"] / max(status["accepted"], 1) * 100
         declined = status["declined"] / max(status["requests"], 1) * 100
-        c[4].metric("Riders cancelled", f"{rate:.1f}%", f"{declined:.0f}% declined", delta_color="off", delta_arrow="off",
+        c[4].metric("Riders cancelled", f"{rate:.1f}%", f"{declined:.0f}% declined", delta_color="off",
+                    delta_arrow="off",
                     help="Cancelled: accepted the price but no driver came in time. "
                          "Declined: saw the surge price and did not book.")
     else:
@@ -64,7 +68,52 @@ def kpis():
                 help="Time from a window closing to its price being published")
 
 
-def zone_detail(zone, latest, forecast, cars, df):
+def zone_table(latest, prev, forecast):
+    """All zones in a fixed order; click a row to see that zone's details."""
+    focus = st.session_state.get("focus_zone", ZONE_NAMES[0])
+    row_of = {r["zone"]: r for _, r in latest.iterrows()}
+    prev_price = dict(zip(prev["zone"], prev["multiplier"])) if not prev.empty else {}
+    rows = []
+    for z in ZONE_NAMES:
+        r = row_of.get(z)
+        if r is None:
+            continue
+        before = prev_price.get(z, r["multiplier"])
+        trend = "▲" if r["multiplier"] > before else ("▼" if r["multiplier"] < before else "")
+        rows.append({
+            "Zone": f"{z} {trend}".strip(),
+            "Price": r["multiplier"],
+            "In 1 h": forecast[z]["predicted_multiplier"] if z in forecast else None,
+            "Riders": int(r["requests"]),
+            "Drivers": round(float(r["available_drivers"]), 1),
+        })
+    table = pd.DataFrame(rows)
+    order = [z for z in ZONE_NAMES if z in row_of]
+
+    # a new key whenever the focus zone changes, so the highlighted row always matches the details below
+    key = f"zone_table_{focus}"
+
+    def on_select():
+        picked = ((st.session_state.get(key) or {}).get("selection") or {}).get("rows") or []
+        if picked:
+            st.session_state.focus_zone = order[picked[0]]
+
+    st.dataframe(table, hide_index=True, width="stretch", height=388, key=key, on_select=on_select,
+                 selection_mode="single-row",
+                 selection_default={"selection": {"rows": [order.index(focus)] if focus in order else [],
+                                                  "columns": []}},
+                 column_config={
+                     "Zone": st.column_config.TextColumn(width=92, help="▲▼ = price went up / down"),
+                     "Price": st.column_config.ProgressColumn("Price", format="%.1fx", min_value=1.0,
+                                                              max_value=PRICE_CAP, width=88),
+                     "In 1 h": st.column_config.NumberColumn(format="%.1fx", width=52,
+                                                             help="ML forecast: price 1 city hour (60 s) from now"),
+                     "Riders": st.column_config.NumberColumn(width=50),
+                     "Drivers": st.column_config.NumberColumn(format="%.1f", width=55, help="average free drivers"),
+                 })
+
+
+def zone_card(zone, latest, forecast, cars):
     row = latest[latest["zone"] == zone]
     if row.empty:
         st.caption("No price for this zone yet.")
@@ -73,22 +122,23 @@ def zone_detail(zone, latest, forecast, cars, df):
     style = STATUS_STYLE[r["status"]]
     f = forecast.get(zone)
     if f:
-        arrow = "▲" if f["predicted_multiplier"] > r["multiplier"] else ("▼" if f["predicted_multiplier"] < r["multiplier"] else "•")
-        fc = f"<b>{f['predicted_multiplier']:.1f}x</b> {arrow}"
+        p = f["predicted_multiplier"]
+        arrow = "▲" if p > r["multiplier"] else ("▼" if p < r["multiplier"] else "•")
+        fc = f"<b>{p:.1f}x</b> {arrow}"
     else:
         fc = "–"
     free_here = int(((cars["zone"] == zone) & (cars["status"] == "available")).sum()) if not cars.empty else 0
     coming = int(((cars["dest_zone"] == zone) & (cars["status"] == "repositioning")).sum()) if not cars.empty else 0
     rgb = ",".join(str(v) for v in price_color(r["multiplier"], 255)[:3])
-    rain = zone in rain_zones_of(read_control())
-    event = read_control().get("event_zone") == zone
-    tags = (pill("🌧️ rain", "#93c5fd") if rain else "") + (pill("🏏 event", "#fbbf24") if event else "")
+    ctrl = read_control()
+    tags = (pill("🌧️ rain", "#93c5fd") if zone in rain_zones_of(ctrl) else "") + \
+           (pill("🏏 event", "#fbbf24") if ctrl.get("event_zone") == zone else "")
     st.markdown(f"""
 <div class='sf-card'>
   <div style='display:flex;justify-content:space-between;align-items:center'>
-    <h4>📍 {zone}</h4><span>{pill(style['emoji'] + ' ' + r['status'], style['hex'])}{tags}</span>
+    <div><span class='sf-big' style='color:rgb({rgb})'>{r['multiplier']:.1f}x</span></div>
+    <span>{pill(style['emoji'] + ' ' + r['status'], style['hex'])}{tags}</span>
   </div>
-  <div class='sf-big' style='color:rgb({rgb})'>{r['multiplier']:.1f}x</div>
   <div class='sf-muted'>surge price now · in 1 city hour: {fc}</div>
   <table style='width:100%;margin-top:10px;font-size:0.9rem'>
     <tr><td class='sf-muted'>Riders (last city hour)</td><td style='text-align:right'><b>{int(r['requests'])}</b></td></tr>
@@ -98,117 +148,96 @@ def zone_detail(zone, latest, forecast, cars, df):
     <tr><td class='sf-muted'>Cars driving here (surge)</td><td style='text-align:right'><b>{coming}</b></td></tr>
   </table>
 </div>""", unsafe_allow_html=True)
-    hist = df[df["zone"] == zone].tail(40)
-    fig = go.Figure(go.Scatter(x=hist["time"], y=hist["multiplier"], mode="lines", line_shape="hv",
-                               line=dict(color=f"rgb({rgb})", width=2.5), fill="tozeroy",
-                               fillcolor="rgba(249,115,22,0.08)", name="price"))
+
+
+def zone_chart(zone, df, forecast):
+    hist = df[(df["zone"] == zone) & (df["window_end_ms"] >= df["window_end_ms"].max() - 15 * 60 * 1000)]
+    if hist.empty:
+        return
+    color = "rgb({},{},{})".format(*price_color(hist["multiplier"].iloc[-1], 255)[:3])
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=hist["time"], y=hist["requests"], name="riders", yaxis="y2",
+                         marker_color="rgba(148,163,184,0.25)"))
+    fig.add_trace(go.Scatter(x=hist["time"], y=hist["multiplier"], mode="lines", line_shape="hv", name="price",
+                             line=dict(color=color, width=3)))
+    f = forecast.get(zone)
     if f:
-        fig.add_trace(go.Scatter(x=[hist["time"].iloc[-1] + pd.Timedelta(seconds=60)],
-                                 y=[f["predicted_multiplier"]], mode="markers", name="forecast",
-                                 marker=dict(color="#a78bfa", size=10, symbol="diamond")))
-    fig.update_layout(height=150, margin=dict(l=0, r=0, t=0, b=0), showlegend=False,
-                      yaxis=dict(range=[0.9, PRICE_CAP + 0.1], tickformat=".1f"), xaxis=dict(showgrid=False))
+        fig.add_trace(go.Scatter(x=[hist["time"].iloc[-1] + pd.Timedelta(seconds=60)], y=[f["predicted_multiplier"]],
+                                 mode="markers", name="forecast (1 city hour)",
+                                 marker=dict(color="#a78bfa", size=12, symbol="diamond")))
+    fig.update_layout(height=300, margin=dict(l=0, r=0, t=30, b=0), title=f"{zone}: price, last 15 city hours",
+                      legend=dict(orientation="h", y=-0.15),
+                      yaxis=dict(range=[0.9, PRICE_CAP + 0.1], tickformat=".1f", title="price"),
+                      yaxis2=dict(overlaying="y", side="right", showgrid=False, title="riders"))
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
 
 
 @st.fragment(run_every=1)
-def map_row():
-    data = load_prices()
-    if data is None:
-        return
-    df, latest, _, forecast = data
-    cars, requests = live_cars(get_city_feed())
-    ctrl = read_control()
-    rain = rain_zones_of(ctrl)
-    left, right = st.columns([2.3, 1])
-    with left:
-        t = st.columns(4)
-        show_3d = t[0].toggle("3D price towers", key="map_3d")
-        show_moves = t[1].toggle("Suggested moves", value=True, key="map_moves",
-                                 help="Arrows: where free drivers should drive (nearby zones only)")
-        show_trips = t[2].toggle("Trip routes", key="map_trips", help="Lines for cars carrying a rider")
-        show_requests = t[3].toggle("Ride requests", value=True, key="map_requests")
-        moves = city_plan(latest.to_dict("records"), forecast,
-                          free_cars_per_zone(cars) if not cars.empty else
-                          dict(zip(latest["zone"], latest["available_drivers"].round())), rain) if show_moves else []
-        deck = build_deck(latest, forecast, cars, requests, focus_zone=st.session_state.get("focus_zone"),
-                          show_3d=show_3d, show_trip_lines=show_trips, rain_zones=rain, moves=moves,
-                          show_requests=show_requests)
-        st.pydeck_chart(deck, height=560, key="live_map", on_select=on_map_select, selection_mode="single-object")
-        st.markdown(legend_html(cars, requests), unsafe_allow_html=True)
-        if cars.empty:
-            st.caption("No live cars yet: the map shows cars once the simulator is running "
-                       "(they appear within 5 seconds).")
-    with right:
-        st.selectbox("Zone details (or click a zone on the map)", ZONE_NAMES, key="focus_zone")
-        zone_detail(st.session_state.focus_zone, latest, forecast, cars, df)
-
-
-@st.fragment(run_every=3)
-def bottom():
+def live_area():
     data = load_prices()
     if data is None:
         return
     df, latest, prev, forecast = data
-    cars, _ = live_cars(get_city_feed())
+    cars, requests = live_cars(get_city_feed())
     rain = rain_zones_of(read_control())
-    a, b = st.columns([1.5, 1])
-    with a:
-        st.markdown("#### 🗺️ All zones")
+    free = free_cars_per_zone(cars) if not cars.empty else dict(zip(latest["zone"], latest["available_drivers"].round()))
+    moves = city_plan(latest.to_dict("records"), forecast, free, rain)
+
+    t = st.columns(3)
+    show_moves = t[0].toggle("Suggested moves", key="map_moves",
+                             help="Arrows: where free drivers should drive (nearby zones only)")
+    show_trips = t[1].toggle("Trip routes", key="map_trips", help="Lines for cars carrying a rider")
+    show_requests = t[2].toggle("Ride requests", key="map_requests")
+
+    left, right = st.columns([1.65, 1])
+    with left:
+        show_map(latest, forecast, cars, requests if show_requests else requests.iloc[0:0], key="live_map",
+                 focus_zone=st.session_state.get("focus_zone"), rain_zones=rain,
+                 arrows=move_arrows(moves) if show_moves else (), show_trip_lines=show_trips,
+                 on_click=on_map_click)
+        st.markdown(legend_html(cars, requests), unsafe_allow_html=True)
+        if cars.empty:
+            st.caption("No live cars yet: cars appear within 5 seconds of starting the simulator.")
+    with right:
+        st.markdown("**All zones** · tick a row to see its details")
         zone_table(latest, prev, forecast)
+        st.markdown("**Alerts**")
+        render_alerts(alerts(df, forecast, limit=3))
+
+    st.divider()
+    st.pills("Zone details", ZONE_NAMES, key="focus_zone", on_change=keep_a_zone,
+             help="Pick a zone here, click it on the map, or tick its row in the table")
+    a, b, c = st.columns([1, 1.25, 1.1])
+    with a:
+        st.markdown(f"#### {st.session_state.focus_zone}")
+        zone_card(st.session_state.focus_zone, latest, forecast, cars)
     with b:
-        st.markdown("#### 🔔 Alerts")
-        render_alerts(alerts(df, forecast, limit=5))
-        st.markdown("#### 🚗 Suggested driver moves")
-        free = free_cars_per_zone(cars) if not cars.empty else dict(zip(latest["zone"], latest["available_drivers"].round()))
-        moves = city_plan(latest.to_dict("records"), forecast, free, rain)
+        zone_chart(st.session_state.focus_zone, df, forecast)
+    with c:
+        st.markdown("**Suggested driver moves**")
         if not moves and (latest["status"] == "surge").any():
             st.warning("Some zones need drivers, but the zones near them have no spare free drivers "
                        "(their own riders need them). Surge pricing is the only lever right now.")
         elif not moves:
             st.success("City is balanced: no nearby move pays off right now.")
         for m in moves[:5]:
-            st.markdown(f"<div class='sf-alert' style='border-color:#fb923c'>🚗 <b>{m['drivers']}</b> free driver(s) "
+            st.markdown(f"<div class='sf-alert' style='border-color:#fb923c'><b>{m['drivers']}</b> free driver(s) "
                         f"<b>{m['from']}</b> → <b>{m['to']}</b> · {m['eta_min']} min · arrive at "
                         f"~{m['price_arrival']:.1f}x · <b>+PKR {m['gain_pkr']:,}</b>/trip</div>",
                         unsafe_allow_html=True)
         st.caption("Only zones a driver can reach within 25 city minutes. Personal advice: **Driver** page.")
-    charts(df)
 
 
-def zone_table(latest, prev, forecast):
-    prev_price = dict(zip(prev["zone"], prev["multiplier"])) if not prev.empty else {}
-    rows = []
-    for _, r in latest.sort_values("multiplier", ascending=False).iterrows():
-        before = prev_price.get(r["zone"], r["multiplier"])
-        trend = "▲" if r["multiplier"] > before else ("▼" if r["multiplier"] < before else "•")
-        rows.append({
-            "": STATUS_STYLE[r["status"]]["emoji"],
-            "Zone": r["zone"],
-            "Price": r["multiplier"],
-            "Trend": trend,
-            "In 1 h": forecast[r["zone"]]["predicted_multiplier"] if r["zone"] in forecast else None,
-            "Riders": int(r["requests"]),
-            "Drivers": round(float(r["available_drivers"]), 1),
-            "Ratio": r["ratio"],
-        })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=390,
-                 column_config={
-                     "Price": st.column_config.ProgressColumn("Price", format="%.1fx", min_value=1.0,
-                                                              max_value=PRICE_CAP),
-                     "In 1 h": st.column_config.NumberColumn(format="%.1fx",
-                                                             help="ML forecast: price 1 city hour (60 s) from now"),
-                     "Drivers": st.column_config.NumberColumn(format="%.1f", help="average free drivers"),
-                     "Ratio": st.column_config.NumberColumn(format="%.2f", help="ride requests / free drivers"),
-                 })
-
-
-def charts(df):
+@st.fragment(run_every=3)
+def charts():
+    data = load_prices()
+    if data is None:
+        return
+    df = data[0]
     end = df["window_end_ms"].max()
     recent = df[df["window_end_ms"] >= end - 15 * 60 * 1000]
     zone = st.session_state.get("focus_zone", ZONE_NAMES[0])
-    tab1, tab2, tab3 = st.tabs(["📈 Prices over time", f"⚖️ Riders vs drivers · {zone}",
-                                f"🧮 Smoothing effect · {zone}"])
+    tab1, tab2, tab3 = st.tabs(["Prices over time", f"Riders vs drivers · {zone}", f"Smoothing effect · {zone}"])
     with tab1:
         fig = go.Figure()
         for zn in ZONE_NAMES:
@@ -241,7 +270,10 @@ def charts(df):
 
 
 def page():
-    st.session_state.setdefault("focus_zone", ZONE_NAMES[0])
+    if not st.session_state.get("focus_zone"):
+        st.session_state.focus_zone = ZONE_NAMES[0]
+    st.session_state.setdefault("map_moves", True)        # defaults of the map switches (set once)
+    st.session_state.setdefault("map_requests", True)
     kpis()
-    map_row()
-    bottom()
+    live_area()
+    charts()

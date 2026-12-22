@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<!--
+  SurgeFlow street map (Streamlit component, used by dashboard/live_map.py).
+  Real map tiles (free Esri street / dark / satellite tiles, no API key) drawn with Leaflet - needs NO WebGL.
+  Python sends the data every second ("streamlit:render"); this page keeps the same map (your zoom/pan stay)
+  and only redraws the layers. Moving cars glide along their route between updates.
+  Clicking a zone or a car sends {kind, value, zone, t} back to Python.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="lib/leaflet.css">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  #map { width: 100%; border-radius: 12px; background: #0f172a; }
+  .zlabel { display: inline-block; transform: translate(-50%, -50%); white-space: nowrap; cursor: pointer;
+            background: rgba(15, 23, 42, 0.85); color: #fff; font: 700 12px/1.25 'Source Sans Pro', Arial, sans-serif;
+            padding: 2px 8px; border-radius: 999px; border: 2px solid var(--c); box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+  .arrowhead { transform: translate(-50%, -50%); font-size: 18px; line-height: 18px; }
+  .leaflet-tooltip.tip { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px;
+                         font: 13px/1.4 'Source Sans Pro', Arial, sans-serif; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+  .leaflet-tooltip.tip::before { display: none; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script src="lib/leaflet.js"></script>
+<script>
+// Free Esri (ArcGIS) map tiles, no API key needed: [base map, labels on top (or null), attribution]
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/";
+const TILES = {
+  light: [ESRI + "World_Street_Map/MapServer/tile/{z}/{y}/{x}", null, "Tiles &copy; Esri"],
+  dark: [ESRI + "Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+         ESRI + "Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", "Tiles &copy; Esri"],
+  satellite: [ESRI + "World_Imagery/MapServer/tile/{z}/{y}/{x}",
+              ESRI + "Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", "Imagery &copy; Esri"],
+};
+let map = null, tiles = [], tileName = null, viewKey = null, height = 0;
+let groups = {}, cars = [], carMarkers = [], carLines = null;
+
+function send(type, data) {
+  window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
+}
+function clicked(kind, value, zone) {
+  send("streamlit:setComponentValue", {value: {kind: kind, value: value, zone: zone, t: Date.now()}, dataType: "json"});
+}
+function rgba(c) { return `rgba(${c[0]},${c[1]},${c[2]},${(c.length > 3 ? c[3] : 255) / 255})`; }
+function tip(layer, html) { if (html) layer.bindTooltip(html, {sticky: true, className: "tip", direction: "top"}); }
+
+// position of a car right now: moving cars glide along their route leg
+function carPos(c, now) {
+  if (c.leg_end_ms && c.from_lat !== null && c.to_lat !== null) {
+    const f = Math.min(1, Math.max(0, (now - c.leg_start_ms) / Math.max(c.leg_end_ms - c.leg_start_ms, 1)));
+    return [c.from_lat + (c.to_lat - c.from_lat) * f, c.from_lon + (c.to_lon - c.from_lon) * f];
+  }
+  return [c.lat, c.lon];
+}
+
+function init() {
+  map = L.map("map", {preferCanvas: true, zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 120});
+  // place names sit above the base map but below our zones, and never catch clicks
+  map.createPane("placeNames");
+  map.getPane("placeNames").style.zIndex = 350;
+  map.getPane("placeNames").style.pointerEvents = "none";
+  for (const name of ["zones", "rain", "lines", "requests", "arrows", "cars", "pins", "labels"]) {
+    groups[name] = L.layerGroup().addTo(map);
+  }
+  setInterval(animate, 200);
+}
+
+function setTiles(name) {
+  if (name === tileName) return;
+  for (const layer of tiles) map.removeLayer(layer);
+  const t = TILES[name] || TILES.light;
+  tiles = [L.tileLayer(t[0], {attribution: t[2], maxZoom: 19}).addTo(map)];
+  if (t[1]) tiles.push(L.tileLayer(t[1], {maxZoom: 19, pane: "placeNames", opacity: 0.9}).addTo(map));
+  tileName = name;
+}
+
+function curve(a, b) {
+  // gentle curve from a to b (quadratic bezier), like a route arrow
+  const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const d = [b[0] - a[0], b[1] - a[1]];
+  const ctrl = [mid[0] - d[1] * 0.18, mid[1] + d[0] * 0.18];
+  const pts = [];
+  for (let i = 0; i <= 20; i++) {
+    const t = i / 20, u = 1 - t;
+    pts.push([u * u * a[0] + 2 * u * t * ctrl[0] + t * t * b[0], u * u * a[1] + 2 * u * t * ctrl[1] + t * t * b[1]]);
+  }
+  return pts;
+}
+
+function drawArrow(x) {
+  const pts = x.arc ? curve(x.from, x.to) : [x.from, x.to];
+  const line = L.polyline(pts, {color: rgba(x.color_to), weight: x.width, opacity: 0.95,
+                                dashArray: x.arc ? null : "6 6"}).addTo(groups.arrows);
+  tip(line, x.tip);
+  // arrow head at the end, rotated along the last piece of the line (angles do not change with zoom)
+  const p1 = L.CRS.EPSG3857.latLngToPoint(L.latLng(pts[pts.length - 2]), 10);
+  const p2 = L.CRS.EPSG3857.latLngToPoint(L.latLng(pts[pts.length - 1]), 10);
+  const deg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
+  const size = 12 + x.width * 2;
+  L.marker(x.to, {interactive: false, icon: L.divIcon({className: "", iconSize: null,
+    html: `<div class="arrowhead" style="color:${rgba(x.color_to)};font-size:${size}px;` +
+          `transform:translate(-50%,-50%) rotate(${deg}deg)">&#10148;</div>`})}).addTo(groups.arrows);
+}
+
+function render(a) {
+  if (!map) init();
+  if (a.height !== height) {
+    height = a.height;
+    document.getElementById("map").style.height = height + "px";
+    map.invalidateSize();
+    send("streamlit:setFrameHeight", {height: height});
+  }
+  setTiles(a.tiles);
+  if (a.view_key !== viewKey) {             // new place to look at (first load, other driver, other trip)
+    viewKey = a.view_key;
+    if (a.fit) map.fitBounds(a.fit, {padding: [10, 10]});
+    else map.setView([a.view[0], a.view[1]], a.view[2]);
+  }
+  for (const g of Object.values(groups)) g.clearLayers();
+
+  for (const z of a.zones) {
+    const focus = z.zone === a.focus;
+    const poly = L.polygon(z.polygon, {color: focus ? "#ffffff" : rgba(z.line), weight: focus ? 3 : 1.5,
+                                        fillColor: rgba(z.fill), fillOpacity: z.fill[3] / 255 + 0.05}).addTo(groups.zones);
+    tip(poly, z.tip);
+    poly.on("click", () => clicked("zone", z.zone, z.zone));
+    if (z.rain) {
+      L.polygon(z.polygon, {color: "#60a5fa", weight: 2, dashArray: "6 4", fillColor: "#60a5fa", fillOpacity: 0.22,
+                            interactive: false}).addTo(groups.rain);
+    }
+    const label = L.marker([z.lat, z.lon], {icon: L.divIcon({className: "", iconSize: null,
+      html: `<div class="zlabel" style="--c:${rgba(z.line)}">${z.label}</div>`})}).addTo(groups.labels);
+    label.on("click", () => clicked("zone", z.zone, z.zone));
+  }
+  for (const r of a.requests) {
+    tip(L.circleMarker([r.lat, r.lon], {radius: 3, stroke: false, fillColor: rgba(r.color),
+                                        fillOpacity: r.color[3] / 255}).addTo(groups.requests), r.tip);
+  }
+  for (const x of a.arrows) drawArrow(x);
+  for (const p of a.pins) {
+    const m = L.circleMarker(p.pos, {radius: p.size, color: "#ffffff", weight: p.ring ? 3 : 2,
+                                     fillColor: rgba(p.color), fillOpacity: p.ring ? 0.25 : 1}).addTo(groups.pins);
+    tip(m, p.tip);
+  }
+  cars = a.cars;
+  carMarkers = cars.map(c => {
+    const m = L.circleMarker(carPos(c, Date.now()), {radius: 5, color: "#0f172a", weight: 1, fillColor: rgba(c.color),
+                                                     fillOpacity: 1}).addTo(groups.cars);
+    tip(m, c.tip);
+    m.on("click", () => clicked("car", c.driver_id, c.zone));
+    return m;
+  });
+  carLines = a.show_lines ? cars.filter(c => c.line).map(c =>
+    [c, L.polyline([carPos(c, Date.now()), [c.to_lat, c.to_lon]],
+                   {color: rgba(c.color), weight: 1.5, opacity: 0.55, interactive: false}).addTo(groups.lines)]) : [];
+}
+
+function animate() {
+  const now = Date.now();
+  cars.forEach((c, i) => { if (c.leg_end_ms && carMarkers[i]) carMarkers[i].setLatLng(carPos(c, now)); });
+  if (carLines) for (const [c, line] of carLines) line.setLatLngs([carPos(c, now), [c.to_lat, c.to_lon]]);
+}
+
+window.addEventListener("message", e => {
+  if (e.data && e.data.type === "streamlit:render") render(e.data.args);
+});
+send("streamlit:componentReady", {apiVersion: 1});
+</script>
+</body>
+</html>

@@ -18,6 +18,10 @@ data/
 .vscode/
 .idea/
 
+# Frontend
+node_modules/
+frontend/dist/
+
 runtime/
 
 CLAUDE.md
