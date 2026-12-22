@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeftRight } from 'lucide-react';
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import { api } from '../api';
-import { CityMap, type RouteLine } from '../components/CityMap';
+import { CityMap, type MapPin, type RouteLine } from '../components/CityMap';
 import type { CityState, RiderQuoteResponse, ZoneShape } from '../types';
 
 interface RiderViewProps {
@@ -51,6 +51,20 @@ export function RiderView({ state, zoneShapes }: RiderViewProps) {
     }
     return list;
   }, [pickup, dropoff, quote, zoneShapes]);
+
+  const { pins, fitPoints } = useMemo(() => {
+    const a = zoneShapes.find((z) => z.name === pickup);
+    const b = zoneShapes.find((z) => z.name === dropoff);
+    if (!a || !b) return { pins: [] as MapPin[], fitPoints: null };
+    return {
+      pins: [
+        { pos: [a.lat, a.lon], color: '#10b981', label: `Pickup: ${pickup}` },
+        { pos: [b.lat, b.lon], color: '#ff3b30', label: `Drop-off: ${dropoff}` },
+      ] as MapPin[],
+      // zoom to the trip only (not the driver line), so the map does not jump every few seconds
+      fitPoints: [[a.lat, a.lon], [b.lat, b.lon]] as [number, number][],
+    };
+  }, [pickup, dropoff, zoneShapes]);
 
   return (
     <div className="split-2">
@@ -204,6 +218,8 @@ export function RiderView({ state, zoneShapes }: RiderViewProps) {
         zoneMetrics={state.zones}
         cars={quote?.nearest_car ? [quote.nearest_car] : []}
         routes={routes}
+        pins={pins}
+        fitPoints={fitPoints}
         selectedZone={pickup}
         height={560}
       />
