@@ -3,6 +3,7 @@ import {
   BarChart,
   CartesianGrid,
   Legend,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -83,7 +84,14 @@ export function ForecastView({ state }: ForecastViewProps) {
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={rows} layout="vertical" margin={{ top: 4, right: 16, bottom: 4, left: 20 }}>
                 <CartesianGrid stroke="rgba(20,24,31,0.06)" horizontal={false} />
-                <XAxis type="number" domain={[1, 2.6]} tick={{ fill: '#8892a4', fontSize: 11 }} />
+                {/* start at 0 so a zone at 1.0x (no surge) still gets a visible bar */}
+                <XAxis
+                  type="number"
+                  domain={[0, 2.5]}
+                  ticks={[0, 0.5, 1, 1.5, 2, 2.5]}
+                  tickFormatter={(v: number) => `${v}x`}
+                  tick={{ fill: '#8892a4', fontSize: 11 }}
+                />
                 <YAxis
                   type="category"
                   dataKey="zone"
@@ -100,6 +108,12 @@ export function ForecastView({ state }: ForecastViewProps) {
                   }}
                 />
                 <Legend />
+                <ReferenceLine
+                  x={1}
+                  stroke="#8892a4"
+                  strokeDasharray="4 4"
+                  label={{ value: 'normal', position: 'top', fill: '#8892a4', fontSize: 10 }}
+                />
                 <Bar dataKey="now" name="Now" fill="#161a22" radius={[0, 6, 6, 0]} isAnimationActive={false} />
                 <Bar dataKey="forecast" name="+1h Forecast" fill="#ff5500" radius={[0, 6, 6, 0]} isAnimationActive={false} />
               </BarChart>
