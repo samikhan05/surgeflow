@@ -1,7 +1,7 @@
 pyspark==3.5.9
 kafka-python
 pandas
-numpy
+numpy==2.2.6
 streamlit
 plotly
 pydeck

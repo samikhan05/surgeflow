@@ -8,6 +8,7 @@ import {
   Polyline,
   TileLayer,
   Tooltip,
+  useMap,
 } from 'react-leaflet';
 import type { CarPosition, RideRequestDot, ZoneMetric, ZoneShape } from '../types';
 import {
@@ -17,6 +18,12 @@ import {
   interpolateAlongPath,
   type LatLon,
 } from '../utils/roadNetwork';
+
+export interface MapPin {
+  pos: [number, number];
+  color: string;
+  label: string;
+}
 
 export interface RouteLine {
   from: [number, number];
@@ -41,6 +48,25 @@ interface CityMapProps {
   showZoneLabels?: boolean;
   height?: number;
   highlightPoint?: [number, number] | null;
+  pins?: MapPin[];
+  /** zoom the map so all these points are visible (re-zooms only when the points change) */
+  fitPoints?: [number, number][] | null;
+}
+
+// Free Esri street tiles: no API key, and allowed for apps (tile.openstreetmap.org is not meant for app traffic)
+const TILE_URL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+const TILE_ATTRIBUTION = 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors';
+
+function FitView({ points }: { points: [number, number][] }) {
+  const map = useMap();
+  const key = JSON.stringify(points);
+  useEffect(() => {
+    if (points.length >= 2) {
+      map.fitBounds(L.latLngBounds(points), { padding: [60, 60], maxZoom: 14 });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, map]);
+  return null;
 }
 
 function priceColor(multiplier: number): string {
@@ -203,6 +229,8 @@ export function CityMap({
   showZoneLabels = true,
   height = 520,
   highlightPoint = null,
+  pins = [],
+  fitPoints = null,
 }: CityMapProps) {
   const metricMap = useMemo(() => {
     const m = new Map<string, ZoneMetric>();
@@ -227,10 +255,8 @@ export function CityMap({
         zoomControl={false}
         style={{ width: '100%', height: '100%' }}
       >
-        <TileLayer
-          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-          attribution="&copy; OpenStreetMap contributors"
-        />
+        <TileLayer url={TILE_URL} attribution={TILE_ATTRIBUTION} maxZoom={19} />
+        {fitPoints && <FitView points={fitPoints} />}
 
         {/* Zone Voronoi Polygons (under roads so asphalt roads sit cleanly on top) */}
         {zoneShapes.map((shape) => {
@@ -300,6 +326,15 @@ export function CityMap({
         )}
 
         {/* Road-Snapped Route Polylines */}
+        {/* white outline under each route so it stands out from roads and zone borders */}
+        {roadRoutes.map((rt, idx) => (
+          <Polyline
+            key={`route-casing-${idx}`}
+            positions={rt.path}
+            pathOptions={{ color: '#ffffff', weight: 7.5, opacity: 0.9 }}
+            interactive={false}
+          />
+        ))}
         {roadRoutes.map((rt, idx) => (
           <Polyline
             key={idx}
@@ -355,6 +390,19 @@ export function CityMap({
               />
             );
           })}
+
+        {pins.map((p) => (
+          <CircleMarker
+            key={`pin-${p.label}`}
+            center={p.pos}
+            radius={9}
+            pathOptions={{ color: '#ffffff', weight: 3, fillColor: p.color, fillOpacity: 1 }}
+          >
+            <Tooltip permanent direction="top" offset={[0, -10]} className="zone-tooltip">
+              {p.label}
+            </Tooltip>
+          </CircleMarker>
+        ))}
 
         {highlightPoint && (
           <CircleMarker
